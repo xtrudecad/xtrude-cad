@@ -180,6 +180,80 @@ fn test_saving_the_same_document_writes_the_same_bytes() {
 }
 
 #[test]
+fn test_saving_over_an_existing_document_replaces_it_and_leaves_no_part_file() {
+    let tmp = TmpDir::new();
+    let path = tmp.join("part.xtrude");
+    let part = tmp.join("part.xtrude.part");
+    document::save_scene(&square_scene(), &path).unwrap();
+    assert!(!part.exists());
+    assert_eq!(load(&path).unwrap().mesh().faces.len(), 1);
+
+    let mut two = square_scene();
+    quad(two.mesh_mut(), 2., 3., 0., 1., 0.);
+    document::save_scene(&two, &path).unwrap();
+    assert!(!part.exists());
+    assert_eq!(load(&path).unwrap().mesh().faces.len(), 2);
+
+    std::fs::write(&part, b"stray bytes from an interrupted save").unwrap();
+    document::save_scene(&square_scene(), &path).unwrap();
+    assert!(!part.exists());
+    assert_eq!(load(&path).unwrap().mesh().faces.len(), 1);
+}
+
+#[test]
+fn test_a_failed_save_leaves_no_part_file_and_keeps_an_existing_document() {
+    let tmp = TmpDir::new();
+    let mut two = square_scene();
+    quad(two.mesh_mut(), 2., 3., 0., 1., 0.);
+
+    // Target's parent folder does not exist.
+    let missing = tmp.join("no_such_dir").join("part.xtrude");
+    assert!(matches!(
+        document::save_scene(&two, &missing),
+        Err(DocError::Io(_))
+    ));
+    assert!(!missing.exists());
+    assert!(!tmp.join("no_such_dir").exists());
+
+    // Target is an existing folder: `<folder>.part` is written and synced in `tmp`,
+    // then `rename` fails and `<folder>.part` is removed.
+    let folder = tmp.join("folder.xtrude");
+    std::fs::create_dir(&folder).unwrap();
+    let inside = folder.join("keep.xtrude");
+    document::save_scene(&square_scene(), &inside).unwrap();
+    let inside_bytes = std::fs::read(&inside).unwrap();
+    assert!(matches!(
+        document::save_scene(&two, &folder),
+        Err(DocError::Io(_))
+    ));
+    assert!(!tmp.join("folder.xtrude.part").exists());
+    assert!(folder.is_dir());
+    assert_eq!(std::fs::read(&inside).unwrap(), inside_bytes);
+
+    // An existing document at `existing` stays untouched when a save fails.
+    let existing = tmp.join("existing.xtrude");
+    document::save_scene(&square_scene(), &existing).unwrap();
+    let original = std::fs::read(&existing).unwrap();
+
+    assert!(matches!(
+        document::save_scene(&two, &existing.join("child.xtrude")),
+        Err(DocError::Io(_))
+    ));
+    assert_eq!(std::fs::read(&existing).unwrap(), original);
+    assert!(!tmp.join("existing.xtrude.part").exists());
+
+    let part_dir = tmp.join("existing.xtrude.part");
+    std::fs::create_dir(&part_dir).unwrap();
+    assert!(matches!(
+        document::save_scene(&two, &existing),
+        Err(DocError::Io(_))
+    ));
+    assert_eq!(std::fs::read(&existing).unwrap(), original);
+    assert_eq!(load(&existing).unwrap().mesh().faces.len(), 1);
+    std::fs::remove_dir(&part_dir).unwrap();
+}
+
+#[test]
 fn test_an_igz_opened_and_saved_becomes_a_document() {
     let mut s = Scene::new();
     igz::load_into(&mut s, &data("upstream_removed_features.igz"), None).unwrap();

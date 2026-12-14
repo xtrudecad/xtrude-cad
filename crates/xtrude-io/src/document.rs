@@ -107,7 +107,7 @@ pub fn save_scene(scene: &Scene, path: &Path) -> Result<(), DocError> {
     Ok(())
 }
 
-/// Write via a sibling temp file + rename.
+/// Write via a sibling `<file>.part`, synced to disk before the rename.
 pub fn write_atomic(path: &Path, data: &[u8]) -> std::io::Result<()> {
     let mut name = path
         .file_name()
@@ -115,11 +115,31 @@ pub fn write_atomic(path: &Path, data: &[u8]) -> std::io::Result<()> {
         .unwrap_or_default();
     name.push(".part");
     let tmp = path.with_file_name(name);
-    let res = std::fs::write(&tmp, data).and_then(|_| std::fs::rename(&tmp, path));
+    let res = write_and_sync(&tmp, data).and_then(|()| std::fs::rename(&tmp, path));
     if res.is_err() {
         let _ = std::fs::remove_file(&tmp);
+        return res;
     }
-    res
+    #[cfg(unix)]
+    sync_parent_dir(path);
+    Ok(())
+}
+
+fn write_and_sync(path: &Path, data: &[u8]) -> std::io::Result<()> {
+    let mut file = std::fs::File::create(path)?;
+    file.write_all(data)?;
+    file.sync_all()
+}
+
+#[cfg(unix)]
+fn sync_parent_dir(path: &Path) {
+    let dir = match path.parent() {
+        Some(p) if !p.as_os_str().is_empty() => p,
+        _ => Path::new("."),
+    };
+    if let Ok(d) = std::fs::File::open(dir) {
+        let _ = d.sync_all();
+    }
 }
 
 /// Replace `scene`'s contents with the document stored at `path`.
