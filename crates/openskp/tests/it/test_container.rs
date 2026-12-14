@@ -190,3 +190,79 @@ fn range_past_the_buffer_is_clamped() {
     let nodes = parse_tlv_recursive(&data, 0, data.len() + 100, &CONTAINER_TAGS).unwrap();
     assert_eq!(nodes.len(), 1);
 }
+
+/// Build a VFF file whose single deflated `model.dat` entry inflates to
+/// `actual_bytes` zeros, while both the local file header and the central
+/// directory header declare `declared_bytes` uncompressed.
+fn vff_file_with_lied_uncompressed_size(actual_bytes: usize, declared_bytes: u32) -> Vec<u8> {
+    let mut zip = Cursor::new(Vec::new());
+    let mut w = zip::ZipWriter::new(&mut zip);
+    let opts = zip::write::SimpleFileOptions::default()
+        .compression_method(zip::CompressionMethod::Deflated);
+    w.start_file("model.dat", opts).unwrap();
+    w.write_all(&vec![0u8; actual_bytes]).unwrap();
+    w.finish().unwrap();
+    let mut zip_bytes = zip.into_inner();
+
+    // Local file header starts at 0 (`PK\x03\x04`), uncompressed size at 22..26.
+    assert_eq!(&zip_bytes[0..4], b"PK\x03\x04");
+    assert_eq!(
+        u32::from_le_bytes(zip_bytes[22..26].try_into().unwrap()),
+        actual_bytes as u32
+    );
+    zip_bytes[22..26].copy_from_slice(&declared_bytes.to_le_bytes());
+
+    // Central directory header (`PK\x01\x02`), uncompressed size at cd+24..cd+28.
+    let cd = zip_bytes
+        .windows(4)
+        .position(|w| w == b"PK\x01\x02")
+        .expect("central directory");
+    assert_eq!(
+        u32::from_le_bytes(zip_bytes[cd + 24..cd + 28].try_into().unwrap()),
+        actual_bytes as u32
+    );
+    zip_bytes[cd + 24..cd + 28].copy_from_slice(&declared_bytes.to_le_bytes());
+
+    let mut out = container::MAGIC.to_vec();
+    out.extend(utf16("SketchUp Model"));
+    out.extend(b"\xFF\xFE\xFF\x0E");
+    out.extend(utf16("{24.0.484}"));
+    out.extend(zip_bytes);
+    out
+}
+
+#[test]
+fn zip_entry_inflating_past_its_declared_size_is_refused() {
+    for declared in [0u32, 16u32] {
+        let file = vff_file_with_lied_uncompressed_size(65_536, declared);
+        let Ok(Container::Vff(mut archive)) = container::open(file.clone()) else {
+            panic!("expected a VFF container");
+        };
+        let err = archive.read("model.dat").unwrap_err();
+        assert_eq!(err.stage, Some(Stage::ZipExtract));
+        let stopped_at_declared = err
+            .message
+            .contains("larger than its declared uncompressed size")
+            || err
+                .message
+                .contains(&format!("expands beyond its declared {declared}-byte size"));
+        assert!(
+            stopped_at_declared,
+            "unexpected error message: {}",
+            err.message
+        );
+
+        let parse_err = openskp::full_parse_bytes(file).unwrap_err();
+        assert_eq!(parse_err.stage, Some(Stage::ZipExtract));
+        assert!(
+            parse_err
+                .message
+                .contains("larger than its declared uncompressed size")
+                || parse_err
+                    .message
+                    .contains(&format!("expands beyond its declared {declared}-byte size")),
+            "unexpected parse error message: {}",
+            parse_err.message
+        );
+    }
+}

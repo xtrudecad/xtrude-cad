@@ -54,6 +54,68 @@ fn test_a_newer_format_is_refused() {
 }
 
 #[test]
+fn test_format_numbers_below_one_and_non_integers_are_refused() {
+    let tmp = TmpDir::new();
+    let base = tmp.join("base.xtrude");
+    document::save_scene(&square_scene(), &base).unwrap();
+    for (label, bad) in [
+        ("zero", serde_json::json!(0)),
+        ("minus_one", serde_json::json!(-1)),
+        ("string", serde_json::json!("0")),
+        ("float", serde_json::json!(1.5)),
+        ("null", serde_json::Value::Null),
+    ] {
+        let mut doc = document_json(&base);
+        doc["xtrude_format"] = bad;
+        let path = tmp.join(&format!("{label}.xtrude"));
+        write_document_json(&path, &doc);
+        let mut s = square_scene();
+        let err = document::load_into(&mut s, &path, None).expect_err(label);
+        assert!(
+            matches!(err, DocError::Corrupt(ref f, _) if f == &format!("{label}.xtrude")),
+            "{label}: {err:?}"
+        );
+        assert_eq!(s.mesh().faces.len(), 1, "{label}: existing scene kept");
+    }
+}
+
+#[test]
+fn test_decompression_stops_at_the_byte_ceiling() {
+    assert_eq!(document::MAX_DOCUMENT_BYTES, 4 * 1024 * 1024 * 1024);
+    let tmp = TmpDir::new();
+    let path = tmp.join("square.xtrude");
+    document::save_scene(&square_scene(), &path).unwrap();
+    let gz = std::fs::read(&path).unwrap();
+    let unpacked = document_text(&path).into_bytes();
+    let exact = unpacked.len() as u64;
+
+    let mut s = Scene::new();
+    document::load_bytes_with_limit(&mut s, &gz, "square.xtrude", exact, None)
+        .expect("exact limit opens");
+    assert_eq!(s.mesh().faces.len(), 1);
+
+    for (label, raw, limit) in [
+        ("gz_one_over", &gz[..], exact - 1),
+        ("gz_small_cap", &gz[..], 64),
+        ("raw_one_over", &unpacked[..], exact - 1),
+    ] {
+        let mut s = Scene::new();
+        match document::load_bytes_with_limit(&mut s, raw, "big.xtrude", limit, None) {
+            Err(DocError::Corrupt(file, msg)) => {
+                assert_eq!(file, "big.xtrude", "{label}");
+                assert!(msg.contains("too large"), "{label}: {msg}");
+            }
+            other => panic!("{label}: {other:?}"),
+        }
+    }
+
+    let mut s = Scene::new();
+    document::load_bytes_with_limit(&mut s, &unpacked, "raw.xtrude", exact, None)
+        .expect("exact unpacked limit opens");
+    assert_eq!(s.mesh().faces.len(), 1);
+}
+
+#[test]
 fn test_a_damaged_file_is_an_error_never_a_panic() {
     let tmp = TmpDir::new();
     let path = tmp.join("good.xtrude");

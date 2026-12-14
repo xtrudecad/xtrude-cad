@@ -156,7 +156,9 @@ impl VffArchive {
         self.zip.index_for_name(name).is_some()
     }
 
-    /// `_validate_zip_entry_size` then `zf.read(name)`.
+    /// `_validate_zip_entry_size` then `zf.read(name)`, enforcing the
+    /// declared uncompressed size during inflation (as Python's `zipfile`
+    /// does).
     pub fn read(&mut self, name: &str) -> Result<Vec<u8>, SkpParseError> {
         let zip_err = |e: zip::result::ZipError| {
             SkpParseError::new(
@@ -165,16 +167,26 @@ impl VffArchive {
             )
             .caused_by(e)
         };
-        let mut entry = self.zip.by_name(name).map_err(zip_err)?;
-        validate_zip_entry_size(name, entry.size(), entry.compressed_size())?;
-        let mut out = Vec::with_capacity(entry.size().min(RATIO_CHECK_THRESHOLD_BYTES) as usize);
-        entry.read_to_end(&mut out).map_err(|e| {
-            SkpParseError::new(
-                format!("Cannot read ZIP entry '{name}': {e}"),
+        let entry = self.zip.by_name(name).map_err(zip_err)?;
+        let declared = entry.size();
+        validate_zip_entry_size(name, declared, entry.compressed_size())?;
+        let mut out = Vec::with_capacity(declared.min(RATIO_CHECK_THRESHOLD_BYTES) as usize);
+        entry
+            .take(declared.saturating_add(1))
+            .read_to_end(&mut out)
+            .map_err(|e| {
+                SkpParseError::new(
+                    format!("Cannot read ZIP entry '{name}': {e}"),
+                    Stage::ZipExtract,
+                )
+                .caused_by(e)
+            })?;
+        if out.len() as u64 > declared {
+            return Err(SkpParseError::new(
+                format!("ZIP entry '{name}' expands beyond its declared {declared}-byte size"),
                 Stage::ZipExtract,
-            )
-            .caused_by(e)
-        })?;
+            ));
+        }
         Ok(out)
     }
 

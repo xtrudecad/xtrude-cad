@@ -30,7 +30,7 @@
 //! volumes follow the length unit).
 
 use std::collections::HashMap;
-use std::io::Read;
+use std::io::{BufReader, Read, Seek, SeekFrom};
 use std::path::Path;
 
 use serde_json::{Map, Value};
@@ -44,8 +44,33 @@ mod geom;
 /// The newest format this build reads: the ZIP container with binary
 /// geometry blocks.
 pub const CURRENT_FORMAT: i64 = 3;
+/// Maximum uncompressed size of `document.json` (or a plain-JSON `.igz`):
+/// 4 GiB. Deflate can expand a hostile ZIP member ~1032×, so inflation
+/// stops here while leaving ample room for real models.
+pub const MAX_DOCUMENT_BYTES: u64 = 4 * 1024 * 1024 * 1024;
+/// Maximum combined uncompressed size of all `geom/*` binary blocks in a
+/// format-3 `.igz` archive: 4 GiB.
+pub const MAX_GEOM_BYTES: u64 = 4 * 1024 * 1024 * 1024;
 const ZIP_MAGIC: &[u8] = b"PK\x03\x04";
 const DOC_ENTRY: &str = "document.json";
+
+/// Decompression ceilings for reading an IngeTrazo `.igz` document.
+#[derive(Debug, Clone, Copy)]
+pub struct Limits {
+    /// Maximum uncompressed bytes for `document.json` (or plain JSON).
+    pub document_bytes: u64,
+    /// Maximum combined uncompressed bytes across all `geom/*` blocks.
+    pub geom_bytes: u64,
+}
+
+impl Default for Limits {
+    fn default() -> Self {
+        Self {
+            document_bytes: MAX_DOCUMENT_BYTES,
+            geom_bytes: MAX_GEOM_BYTES,
+        }
+    }
+}
 
 #[derive(Debug, thiserror::Error)]
 pub enum IgzError {
@@ -83,36 +108,74 @@ fn file_name(path: &Path) -> String {
 
 /// The document's JSON from either shape: plain JSON, or the ZIP
 /// container.
-fn read_document(path: &Path) -> Result<RawDocument, IgzError> {
-    let raw = std::fs::read(path)?;
+fn read_document(path: &Path, limits: Limits) -> Result<RawDocument, IgzError> {
+    let mut file = std::fs::File::open(path)?;
     let name = file_name(path);
+    let mut head = [0u8; 4];
+    let is_zip = file.read_exact(&mut head).is_ok() && head == ZIP_MAGIC;
+    file.seek(SeekFrom::Start(0))?;
+
     let mut members = HashMap::new();
-    let text = if raw.starts_with(ZIP_MAGIC) {
+    let doc_too_large = || {
+        IgzError::Corrupt(
+            name.clone(),
+            format!(
+                "document is too large (exceeds {} bytes)",
+                limits.document_bytes
+            ),
+        )
+    };
+    let raw_doc = if is_zip {
         let corrupt = |e: zip::result::ZipError| IgzError::Corrupt(name.clone(), e.to_string());
-        let mut archive = zip::ZipArchive::new(std::io::Cursor::new(raw)).map_err(corrupt)?;
-        let mut s = String::new();
+        let mut archive = zip::ZipArchive::new(BufReader::new(file)).map_err(corrupt)?;
+        let mut doc_bytes = Vec::new();
         archive
             .by_name(DOC_ENTRY)
             .map_err(|_| IgzError::NotADocument(name.clone()))?
-            .read_to_string(&mut s)?;
+            .take(limits.document_bytes.saturating_add(1))
+            .read_to_end(&mut doc_bytes)?;
+        if doc_bytes.len() as u64 > limits.document_bytes {
+            return Err(doc_too_large());
+        }
         let names: Vec<String> = archive
             .file_names()
             .filter_map(Result::ok)
             .filter(|n| n.starts_with(geom::GEOM_PREFIX))
             .map(|n| n.into_owned())
             .collect();
+        let mut used_geom: u64 = 0;
         for member in names {
+            let budget = limits.geom_bytes.saturating_sub(used_geom);
             let mut bytes = Vec::new();
             archive
                 .by_name(&member)
                 .map_err(corrupt)?
+                .take(budget.saturating_add(1))
                 .read_to_end(&mut bytes)?;
+            if bytes.len() as u64 > budget {
+                return Err(IgzError::Corrupt(
+                    name.clone(),
+                    format!(
+                        "document is too large (geometry blocks exceed {} bytes)",
+                        limits.geom_bytes
+                    ),
+                ));
+            }
+            used_geom += bytes.len() as u64;
             members.insert(member, bytes);
         }
-        s
+        doc_bytes
     } else {
-        String::from_utf8(raw).map_err(|e| IgzError::Corrupt(name.clone(), e.to_string()))?
+        let mut doc_bytes = Vec::new();
+        file.take(limits.document_bytes.saturating_add(1))
+            .read_to_end(&mut doc_bytes)?;
+        if doc_bytes.len() as u64 > limits.document_bytes {
+            return Err(doc_too_large());
+        }
+        doc_bytes
     };
+    let text =
+        String::from_utf8(raw_doc).map_err(|e| IgzError::Corrupt(name.clone(), e.to_string()))?;
     // a document written before non-finite values were refused may hold
     // NaN / Infinity tokens
     let (text, _) = neutralise_constants(&text);
@@ -174,6 +237,16 @@ fn geometry_blocks(
 pub fn load_into(
     scene: &mut Scene,
     path: &Path,
+    progress: Option<Progress<'_>>,
+) -> Result<(), IgzError> {
+    load_into_with_limits(scene, path, Limits::default(), progress)
+}
+
+/// [`load_into`] with explicit decompression [`Limits`].
+pub fn load_into_with_limits(
+    scene: &mut Scene,
+    path: &Path,
+    limits: Limits,
     mut progress: Option<Progress<'_>>,
 ) -> Result<(), IgzError> {
     let mut tick = |f: f64, t: &str| {
@@ -182,18 +255,26 @@ pub fn load_into(
         }
     };
     tick(0.05, "Reading the document…");
-    let doc = read_document(path)?;
-    let fmt = doc
-        .data
-        .get("igz_format")
-        .and_then(Value::as_i64)
-        .unwrap_or(1);
+    let name = file_name(path);
+    let doc = read_document(path, limits)?;
+    let fmt = match doc.data.get("igz_format") {
+        None => 1,
+        Some(v) => v
+            .as_i64()
+            .ok_or_else(|| IgzError::Corrupt(name.clone(), "invalid igz_format".into()))?,
+    };
+    if fmt < 1 {
+        return Err(IgzError::Corrupt(
+            name,
+            format!("invalid document format v{fmt}"),
+        ));
+    }
     if fmt > CURRENT_FORMAT {
         return Err(IgzError::TooNew(fmt));
     }
     let empty = Value::Object(Map::new());
     let payload = doc.data.get("scene").unwrap_or(&empty);
-    let geom = geometry_blocks(payload, &doc.members, &file_name(path))?;
+    let geom = geometry_blocks(payload, &doc.members, &name)?;
     read_payload(scene, payload, &geom, &mut tick);
     Ok(())
 }
