@@ -35,6 +35,7 @@ pub fn unit_scale(unit: &str) -> Option<f64> {
 
 const BINARY_HEADER_SIZE: u64 = 84;
 const BINARY_TRIANGLE_SIZE: u64 = 50;
+const BINARY_PROBE_SIZE: u64 = 4096;
 const MAX_FLOAT32: f64 = 3.4028234663852886e38;
 const BATCH_SIZE: usize = 4096;
 
@@ -251,6 +252,13 @@ fn flush(target: &mut Mesh, batch: &mut Vec<[[f64; 3]; 3]>) {
     batch.clear();
 }
 
+fn payload_looks_binary(probe: &[u8]) -> bool {
+    probe.contains(&0)
+        || !probe
+            .split(u8::is_ascii_whitespace)
+            .any(|tok| tok.eq_ignore_ascii_case(b"facet"))
+}
+
 /// Parse and prepare STL geometry without touching a scene (safe on a
 /// worker thread). `scale` is metres per file unit.
 pub fn parse_stl(
@@ -271,8 +279,17 @@ pub fn parse_stl(
     if file.read_exact(&mut header).is_ok() {
         count = u32::from_le_bytes([header[80], header[81], header[82], header[83]]) as u64;
         let expected = BINARY_HEADER_SIZE + count * BINARY_TRIANGLE_SIZE;
-        binary =
-            size >= expected && (size == expected || !header[..5].eq_ignore_ascii_case(b"solid"));
+        binary = if size < expected {
+            false
+        } else if size == expected || !header[..5].eq_ignore_ascii_case(b"solid") {
+            true
+        } else {
+            let mut probe = Vec::with_capacity(BINARY_PROBE_SIZE as usize);
+            (&mut file)
+                .take(BINARY_PROBE_SIZE)
+                .read_to_end(&mut probe)?;
+            payload_looks_binary(&probe)
+        };
     }
     let mut target = Mesh::new();
     let mut batch: Vec<[[f64; 3]; 3]> = Vec::new();
