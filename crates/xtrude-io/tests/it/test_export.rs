@@ -165,6 +165,47 @@ fn test_obj_vertices_deduped_and_indices_valid() {
     }
 }
 
+#[test]
+fn test_obj_dedups_negative_and_positive_zero_vertices() {
+    let mut s = Scene::new();
+    s.mesh_mut().add_face(
+        &[v3(-1e-9, 0.0, 0.0), v3(1.0, 0.0, 0.0), v3(0.0, 1.0, 0.0)],
+        &[],
+    );
+    let mut m2 = Mesh::new();
+    m2.add_face(
+        &[v3(1e-9, 0.0, 0.0), v3(0.0, 1.0, 0.0), v3(-1.0, 0.0, 0.0)],
+        &[],
+    );
+    let g = Group::new(add_mesh(&mut s.doc.meshes, m2), None);
+    s.doc.groups.push(g);
+
+    let tmp = TmpDir::new();
+    let path = tmp.join("zero.obj");
+    obj::save_obj(&s, &path).unwrap();
+
+    let text = std::fs::read_to_string(&path).unwrap();
+    assert!(
+        !text.contains("-0.000000"),
+        "unexpected -0.000000 in:\n{text}"
+    );
+    let zero_v_lines: Vec<&str> = text
+        .lines()
+        .filter(|l| *l == "v 0.000000 0.000000 0.000000")
+        .collect();
+    assert_eq!(
+        zero_v_lines.len(),
+        1,
+        "expected one origin v line in:\n{text}"
+    );
+
+    let (verts, faces) = read_obj(&path);
+    assert_eq!(verts.len(), 4);
+    assert_eq!(faces.len(), 2);
+    assert_eq!(faces[0].1[0], 1);
+    assert_eq!(faces[1].1[0], 1);
+}
+
 fn paint_top_red(s: &mut Scene, h: &mut History) {
     let m = s.mesh();
     let top = m

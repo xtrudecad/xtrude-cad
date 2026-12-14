@@ -58,13 +58,15 @@ pub fn save_obj(scene: &Scene, path: &Path) -> Result<(), ObjError> {
     let mut verts: Vec<DVec3> = Vec::new();
     let mut vindex: HashMap<(u64, u64, u64), usize> = HashMap::new();
     let mut vidx = |p: DVec3| -> usize {
-        let k = (
-            round_exact(p.x, 6).to_bits(),
-            round_exact(p.y, 6).to_bits(),
-            round_exact(p.z, 6).to_bits(),
+        // -0.0 and 0.0 are the same coordinate.
+        let r = DVec3::new(
+            round_exact(p.x, 6) + 0.0,
+            round_exact(p.y, 6) + 0.0,
+            round_exact(p.z, 6) + 0.0,
         );
+        let k = (r.x.to_bits(), r.y.to_bits(), r.z.to_bits());
         *vindex.entry(k).or_insert_with(|| {
-            verts.push(p);
+            verts.push(r);
             verts.len() // OBJ indices are 1-based
         })
     };
