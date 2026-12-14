@@ -34,5 +34,9 @@ workspace = true
 workspace = true
 
 [[bench]]
+name = "obj_io"
+harness = false
+
+[[bench]]
 name = "stl_import"
 harness = false

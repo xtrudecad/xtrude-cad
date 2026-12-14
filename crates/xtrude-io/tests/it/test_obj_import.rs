@@ -234,3 +234,37 @@ fn test_non_finite_kd_is_refused() {
         Some([1.5, -0.1, 0.2])
     );
 }
+
+#[test]
+fn test_foreign_encoded_obj_comments_still_suggest_unit_and_load() {
+    let tmp = TmpDir::new();
+    let p = tmp.join("latin1.obj");
+    std::fs::write(
+        &p,
+        b"# pi\xe8ce caf\xe9\r\nv 0 0 0\r\nv 35000 0 0\r\nv 0 35000 0\r\nf 1 2 3\r\n",
+    )
+    .unwrap();
+    assert_eq!(obj::suggest_unit(&p), "mm");
+    let mut s = Scene::new();
+    obj::load_obj(&mut s, &p, None, 0.001, None).unwrap();
+    assert_eq!(s.mesh().faces.len(), 1);
+    let (x, y) = xs_ys(&s);
+    assert!((x - 35.0).abs() < 1e-6 && (y - 35.0).abs() < 1e-6);
+}
+
+#[test]
+fn test_suggest_unit_streams_across_buffer_boundaries_and_final_line() {
+    let tmp = TmpDir::new();
+    let p = tmp.join("chunked.obj");
+    // Pad past 128 KiB so vertex lines cross BufReader chunk boundaries,
+    // and end with a vertex line that has no trailing newline.
+    let mut body = "# ".to_string();
+    body.push_str(&"x".repeat(70_000));
+    body.push('\n');
+    for i in 0..4000 {
+        body.push_str(&format!("v {} 0 0\n", i % 10));
+    }
+    body.push_str("v 0 25000 0");
+    std::fs::write(&p, body).unwrap();
+    assert_eq!(obj::suggest_unit(&p), "mm");
+}
