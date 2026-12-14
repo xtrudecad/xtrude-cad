@@ -147,8 +147,10 @@ fn parse_mtl(path: &Path) -> Result<HashMap<String, Option<Rgb>>, ObjError> {
             if parts[0] == "Kd" && parts.len() >= 4 {
                 let c = |i: usize| -> Result<f64, ObjError> {
                     parts[i]
-                        .parse()
-                        .map_err(|_| ObjError::Invalid(format!("bad Kd value {:?}", parts[i])))
+                        .parse::<f64>()
+                        .ok()
+                        .filter(|v| v.is_finite())
+                        .ok_or_else(|| ObjError::Invalid(format!("bad Kd value {:?}", parts[i])))
                 };
                 mats.insert(cur.clone(), Some([c(1)?, c(2)?, c(3)?]));
             }
@@ -165,24 +167,31 @@ pub fn suggest_unit(path: &Path) -> &'static str {
     };
     let mut lo = [f64::INFINITY; 3];
     let mut hi = [f64::NEG_INFINITY; 3];
+    let mut has_vert = false;
     for line in bytes.split(|&b| b == b'\n') {
-        if !line.starts_with(b"v ") {
-            continue;
-        }
         let text = String::from_utf8_lossy(line);
-        let p: Vec<&str> = text.split_whitespace().collect();
-        if p.len() < 4 {
+        let mut words = text.split_whitespace();
+        if words.next() != Some("v") {
             continue;
         }
-        for k in 0..3 {
-            let Ok(v) = p[k + 1].parse::<f64>() else {
-                return "m";
-            };
+        let (Some(sx), Some(sy), Some(sz)) = (words.next(), words.next(), words.next()) else {
+            continue;
+        };
+        let (Ok(x), Ok(y), Ok(z)) = (sx.parse::<f64>(), sy.parse::<f64>(), sz.parse::<f64>())
+        else {
+            return "m";
+        };
+        let coords = [x, y, z];
+        if !coords.iter().all(|v| v.is_finite()) {
+            continue;
+        }
+        for (k, v) in coords.into_iter().enumerate() {
             lo[k] = lo[k].min(v);
             hi[k] = hi[k].max(v);
         }
+        has_vert = true;
     }
-    let span = if hi[0] > lo[0] {
+    let span = if has_vert {
         (0..3).map(|k| hi[k] - lo[k]).fold(f64::MIN, f64::max)
     } else {
         0.0
@@ -346,8 +355,15 @@ pub fn load_obj(
     let (mut current_o, mut current_g) = (String::new(), String::new());
     let mut pending: Vec<Pending> = Vec::new();
     let num = |s: &str| -> Result<f64, ObjError> {
-        s.parse()
-            .map_err(|_| ObjError::Invalid(format!("could not convert string to float: {s:?}")))
+        let v: f64 = s
+            .parse()
+            .map_err(|_| ObjError::Invalid(format!("could not convert string to float: {s:?}")))?;
+        if !v.is_finite() {
+            return Err(ObjError::Invalid(format!(
+                "non-finite vertex coordinate: {s:?}"
+            )));
+        }
+        Ok(v)
     };
     for line in text.lines() {
         let parts: Vec<&str> = line.split_whitespace().collect();
@@ -372,6 +388,11 @@ pub fn load_obj(
                         m[3] * x + m[4] * y + m[5] * z,
                         m[6] * x + m[7] * y + m[8] * z,
                     );
+                }
+                if ![x, y, z].iter().all(|v| v.is_finite()) {
+                    return Err(ObjError::Invalid(format!(
+                        "non-finite vertex coordinate: {line:?}"
+                    )));
                 }
                 verts.push(DVec3::new(x, y, z));
             }
