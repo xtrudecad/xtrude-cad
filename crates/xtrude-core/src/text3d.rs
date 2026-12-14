@@ -122,11 +122,15 @@ struct Flattener {
     cur: Ring,
     scale: f64,
     x0: f64,
+    y0: f64,
 }
 
 impl Flattener {
     fn pt(&self, x: f32, y: f32) -> (f64, f64) {
-        (self.x0 + x as f64 * self.scale, y as f64 * self.scale)
+        (
+            self.x0 + x as f64 * self.scale,
+            self.y0 + y as f64 * self.scale,
+        )
     }
 
     fn flush(&mut self) {
@@ -217,36 +221,54 @@ fn unscaled_metrics(font: &FontRef<'_>) -> skrifa::metrics::Metrics {
     font.metrics(Size::unscaled(), LocationRef::default())
 }
 
-/// Shape `text` and hand each glyph `(the font's outlines, glyph id, pen x
-/// in pixels, pixels per font unit)` to `f`; returns the total advance in
-/// pixels.
-fn shape<F: FnMut(&OutlineGlyphCollection<'_>, GlyphId, f64, f64)>(
+/// Pixels per font unit, or `None` when `units_per_em` is zero or the scale
+/// is not finite.
+fn font_scale(metrics: &skrifa::metrics::Metrics) -> Option<f64> {
+    if metrics.units_per_em == 0 {
+        return None;
+    }
+    let scale = FONT_PX / f64::from(metrics.units_per_em);
+    scale.is_finite().then_some(scale)
+}
+
+fn shape_face<F: FnMut(&OutlineGlyphCollection<'_>, GlyphId, (f64, f64), f64)>(
+    data: &[u8],
+    index: u32,
+    text: &str,
+    mut f: F,
+) -> Option<f64> {
+    let font = FontRef::from_index(data, index).ok()?;
+    let scale = font_scale(&unscaled_metrics(&font))?;
+    let outlines = font.outline_glyphs();
+    let shaper_data = ShaperData::new(&font);
+    let shaper = shaper_data.shaper(&font).build();
+    let mut buf = UnicodeBuffer::new();
+    buf.push_str(text);
+    buf.guess_segment_properties();
+    let out = shaper.shape(buf, ShapeOptions::new());
+    let mut pen = 0.0;
+    for (info, pos) in out.glyph_infos().iter().zip(out.glyph_positions()) {
+        let x = pen + pos.x_offset as f64 * scale;
+        let y = pos.y_offset as f64 * scale;
+        f(&outlines, GlyphId::new(info.glyph_id), (x, y), scale);
+        pen += pos.x_advance as f64 * scale;
+    }
+    Some(pen)
+}
+
+/// Shape `text` and hand each glyph `(the font's outlines, glyph id,
+/// (pen x, y) in pixels, pixels per font unit)` to `f`; returns the total
+/// advance in pixels.
+fn shape<F: FnMut(&OutlineGlyphCollection<'_>, GlyphId, (f64, f64), f64)>(
     family: &str,
     bold: bool,
     italic: bool,
     text: &str,
-    mut f: F,
+    f: F,
 ) -> Option<f64> {
     let id = face_id(family, bold, italic)?;
     database()
-        .with_face_data(id, |data, index| {
-            let font = FontRef::from_index(data, index).ok()?;
-            let scale = FONT_PX / unscaled_metrics(&font).units_per_em as f64;
-            let outlines = font.outline_glyphs();
-            let shaper_data = ShaperData::new(&font);
-            let shaper = shaper_data.shaper(&font).build();
-            let mut buf = UnicodeBuffer::new();
-            buf.push_str(text);
-            buf.guess_segment_properties();
-            let out = shaper.shape(buf, ShapeOptions::new());
-            let mut pen = 0.0;
-            for (info, pos) in out.glyph_infos().iter().zip(out.glyph_positions()) {
-                let x = pen + pos.x_offset as f64 * scale;
-                f(&outlines, GlyphId::new(info.glyph_id), x, scale);
-                pen += pos.x_advance as f64 * scale;
-            }
-            Some(pen)
-        })
+        .with_face_data(id, |data, index| shape_face(data, index, text, f))
         .flatten()
 }
 
@@ -271,15 +293,17 @@ pub fn rings(text: &str, font_family: &str, bold: bool, italic: bool, x: f64) ->
         cur: Vec::new(),
         scale: 1.0,
         x0: 0.0,
+        y0: 0.0,
     };
     shape(
         font_family,
         bold,
         italic,
         text,
-        |glyphs, gid, pen, scale| {
+        |glyphs, gid, (gx, gy), scale| {
             fl.scale = scale;
-            fl.x0 = x + pen;
+            fl.x0 = x + gx;
+            fl.y0 = gy;
             if draw_glyph(glyphs, gid, &mut fl) {
                 fl.flush();
             }
@@ -289,18 +313,22 @@ pub fn rings(text: &str, font_family: &str, bold: bool, italic: bool, x: f64) ->
     fl.rings
 }
 
+fn vertical_metrics_face(data: &[u8], index: u32) -> Option<(f64, f64, f64)> {
+    let metrics = unscaled_metrics(&FontRef::from_index(data, index).ok()?);
+    let scale = font_scale(&metrics)?;
+    let ascent = metrics.ascent as f64 * scale;
+    let descent = -(metrics.descent as f64) * scale;
+    let height = ascent + descent;
+    (ascent.is_finite() && descent.is_finite() && height.is_finite())
+        .then_some((ascent, descent, height))
+}
+
 /// `(ascent, descent, height)` of a font in font pixels (height =
 /// ascent + descent), `None` without the font.
 pub fn vertical_metrics(font_family: &str, bold: bool, italic: bool) -> Option<(f64, f64, f64)> {
     let id = face_id(font_family, bold, italic)?;
     database()
-        .with_face_data(id, |data, index| {
-            let metrics = unscaled_metrics(&FontRef::from_index(data, index).ok()?);
-            let scale = FONT_PX / metrics.units_per_em as f64;
-            let ascent = metrics.ascent as f64 * scale;
-            let descent = -(metrics.descent as f64) * scale;
-            Some((ascent, descent, ascent + descent))
-        })
+        .with_face_data(id, vertical_metrics_face)
         .flatten()
 }
 
@@ -514,4 +542,110 @@ pub fn build_text_letters(
         }
     }
     letters
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn sample_glyph_rings(scale: f64, x0: f64, y0: f64) -> Vec<Ring> {
+        let mut fl = Flattener {
+            rings: Vec::new(),
+            cur: Vec::new(),
+            scale,
+            x0,
+            y0,
+        };
+        // Outer contour exercising move_to, line_to, quad_to, curve_to and close.
+        fl.move_to(0.0, 0.0);
+        fl.line_to(120.0, 0.0);
+        fl.quad_to(160.0, 60.0, 120.0, 120.0);
+        fl.curve_to(80.0, 160.0, 40.0, 160.0, 0.0, 120.0);
+        fl.close();
+        // Second contour (e.g. a diacritic or inner ring).
+        fl.move_to(20.0, 140.0);
+        fl.line_to(60.0, 140.0);
+        fl.line_to(40.0, 180.0);
+        fl.close();
+        fl.rings
+    }
+
+    #[test]
+    fn flattener_y0_shifts_contours_along_y_only() {
+        let base = sample_glyph_rings(0.25, 12.5, 0.0);
+        assert_eq!(base.len(), 2);
+
+        for dy in [37.5, -18.25] {
+            let shifted = sample_glyph_rings(0.25, 12.5, dy);
+            assert_eq!(shifted.len(), base.len());
+            for (r0, r1) in base.iter().zip(&shifted) {
+                assert!(r0.len() >= 3);
+                assert_eq!(r1.len(), r0.len());
+                for (&(bx, by), &(sx, sy)) in r0.iter().zip(r1) {
+                    assert!(bx.is_finite() && by.is_finite());
+                    assert!(sx.is_finite() && sy.is_finite());
+                    assert!((sx - bx).abs() < 1e-11, "x changed: {bx} -> {sx}");
+                    assert!(
+                        ((sy - by) - dy).abs() < 1e-11,
+                        "y shift {} != {dy} ({by} -> {sy})",
+                        sy - by
+                    );
+                }
+            }
+        }
+    }
+
+    /// Minimal SFNT (`head` + `hhea`) with the given `units_per_em`.
+    fn minimal_sfnt(units_per_em: u16) -> Vec<u8> {
+        let mut buf = vec![0u8; 136];
+        // Offset table: TrueType 1.0, 2 tables (`head`, `hhea`).
+        buf[0..4].copy_from_slice(&0x0001_0000u32.to_be_bytes());
+        buf[4..6].copy_from_slice(&2u16.to_be_bytes());
+        buf[6..8].copy_from_slice(&32u16.to_be_bytes());
+        buf[8..10].copy_from_slice(&1u16.to_be_bytes());
+        // Table record 0: `head` at offset 44, length 54 (padded to 56).
+        buf[12..16].copy_from_slice(b"head");
+        buf[20..24].copy_from_slice(&44u32.to_be_bytes());
+        buf[24..28].copy_from_slice(&54u32.to_be_bytes());
+        // Table record 1: `hhea` at offset 100, length 36.
+        buf[28..32].copy_from_slice(b"hhea");
+        buf[36..40].copy_from_slice(&100u32.to_be_bytes());
+        buf[40..44].copy_from_slice(&36u32.to_be_bytes());
+        // `head`: version 1.0, magic 0x5F0F3CF5, unitsPerEm at +18.
+        buf[44..46].copy_from_slice(&1u16.to_be_bytes());
+        buf[56..60].copy_from_slice(&0x5F0F_3CF5u32.to_be_bytes());
+        buf[62..64].copy_from_slice(&units_per_em.to_be_bytes());
+        // `hhea`: version 1.0, ascender 800, descender -200, 1 hMetric.
+        buf[100..102].copy_from_slice(&1u16.to_be_bytes());
+        buf[104..106].copy_from_slice(&800i16.to_be_bytes());
+        buf[106..108].copy_from_slice(&(-200i16).to_be_bytes());
+        buf[134..136].copy_from_slice(&1u16.to_be_bytes());
+        buf
+    }
+
+    #[test]
+    fn zero_units_per_em_returns_none_without_non_finite_numbers() {
+        let valid = minimal_sfnt(1000);
+        let (ascent, descent, height) = vertical_metrics_face(&valid, 0).expect("valid metrics");
+        assert!(ascent.is_finite() && descent.is_finite() && height.is_finite());
+        assert!(height > 0.0);
+        let adv = shape_face(&valid, 0, "A", |_, _, (x, y), scale| {
+            assert!(x.is_finite() && y.is_finite() && scale.is_finite());
+        })
+        .expect("valid shaping");
+        assert!(adv.is_finite());
+
+        let degenerate = minimal_sfnt(0);
+        assert!(
+            FontRef::from_index(&degenerate, 0).is_ok(),
+            "fixture must parse so the units_per_em == 0 guard is exercised"
+        );
+        assert_eq!(vertical_metrics_face(&degenerate, 0), None);
+        let mut called = false;
+        assert_eq!(
+            shape_face(&degenerate, 0, "A", |_, _, _, _| called = true),
+            None
+        );
+        assert!(!called);
+    }
 }
