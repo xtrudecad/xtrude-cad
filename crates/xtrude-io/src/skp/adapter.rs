@@ -100,19 +100,23 @@ pub fn ring_raw(defn: &Definition, lp: &[(i64, i64)]) -> Option<Vec<DVec3>> {
     Some(pts)
 }
 
-/// An instance matrix (row-major 3×3 + translation in inches)
-/// as a matrix whose translation is in metres. A matrix of fewer than 12
-/// values is an error.
+/// An instance matrix (row-major 3×3 + translation in inches, with an optional
+/// homogeneous scale factor `m[12]`) as a matrix whose translation is in metres.
+/// A matrix of fewer than 12 values is an error.
 fn matrix(m: &[f64]) -> Result<DMat4, AdaptError> {
     if m.len() < 12 {
         return Err(format!("instance matrix of {} values", m.len()));
     }
+    let s = match m.get(12).copied() {
+        Some(s) if s.is_finite() && s != 0.0 && s != 1.0 => s,
+        _ => 1.0,
+    };
     #[rustfmt::skip]
     let cols = [
-        m[0], m[3], m[6], 0.0,
-        m[1], m[4], m[7], 0.0,
-        m[2], m[5], m[8], 0.0,
-        m[9] * INCH, m[10] * INCH, m[11] * INCH, 1.0,
+        m[0] * s, m[3] * s, m[6] * s, 0.0,
+        m[1] * s, m[4] * s, m[7] * s, 0.0,
+        m[2] * s, m[5] * s, m[8] * s, 0.0,
+        m[9] * s * INCH, m[10] * s * INCH, m[11] * s * INCH, 1.0,
     ];
     Ok(DMat4::from_cols_array(&cols))
 }
@@ -763,10 +767,13 @@ fn read_thumbnail(path: &Path) -> Option<Vec<u8>> {
     Some(out)
 }
 
-/// A SketchUp GROUP, not a component: its definition is anonymous, named
-/// `Group#N` by SketchUp itself (`^Group#\d+$`, whose `$` also matches
-/// before a final newline).
+/// A SketchUp GROUP, not a component: either the definition carries `is_group`
+/// directly from the file, or (for synthetic fixtures) its definition is named
+/// `Group#N` (`^Group#\d+$`).
 fn is_group_definition(defn: &Definition) -> bool {
+    if defn.is_group {
+        return true;
+    }
     let name = defn.name.strip_suffix('\n').unwrap_or(&defn.name);
     name.strip_prefix("Group#")
         .is_some_and(|n| !n.is_empty() && n.bytes().all(|b| b.is_ascii_digit()))

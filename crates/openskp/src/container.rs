@@ -104,19 +104,34 @@ pub fn validate_zip_entry_size(
 
 /// `_read_meta_units`: the unit-system string (`"Millimeter"`) from
 /// `meta/meta.dat`, a flat TLV list inside one `0x6400` wrapper record.
+/// Follows nested `0x6400` wrappers iteratively up to [`crate::tlv::MAX_TLV_DEPTH`]
+/// levels; deeper nesting returns `None` (#497).
 pub fn read_meta_units(meta: &[u8]) -> Option<String> {
-    let mut pos = 0;
-    while pos + 6 <= meta.len() {
-        let tag = [meta[pos], meta[pos + 1]];
-        let size = crate::tlv::read_u32(meta, pos + 2)? as usize;
-        let body = meta.get(pos + 6..pos + 6 + size)?;
-        if tag == META_WRAPPER_TAG {
-            return read_meta_units(body);
+    let mut start = 0;
+    let mut end = meta.len();
+    for _ in 0..=crate::tlv::MAX_TLV_DEPTH {
+        let mut pos = start;
+        let mut inner = None;
+        while pos + 6 <= end {
+            let tag = [meta[pos], meta[pos + 1]];
+            let size = crate::tlv::read_u32(meta, pos + 2)? as usize;
+            if size > end - pos - 6 {
+                break;
+            }
+            let body_start = pos + 6;
+            let body_end = body_start + size;
+            if tag == META_WRAPPER_TAG {
+                inner = Some((body_start, body_end));
+                break;
+            }
+            if tag == META_UNITS_TAG {
+                return Some(String::from_utf8_lossy(&meta[body_start..body_end]).into_owned());
+            }
+            pos = body_end;
         }
-        if tag == META_UNITS_TAG {
-            return Some(String::from_utf8_lossy(body).into_owned());
-        }
-        pos += 6 + size;
+        let (next_start, next_end) = inner?;
+        start = next_start;
+        end = next_end;
     }
     None
 }

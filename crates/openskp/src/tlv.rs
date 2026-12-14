@@ -112,11 +112,12 @@ pub static CONTAINER_TAGS: TagSet = TagSet::new(&[
     Tag::new(0x40, 0x1F),
 ]);
 
-/// Deepest container nesting [`parse_tlv_recursive`] follows. Python's
-/// recursion limit (1000 frames) stopped a hostile file there with a
-/// `RecursionError`; this keeps the same bound as a parse error instead of
-/// a stack overflow.
-pub const MAX_TLV_DEPTH: usize = 960;
+/// Deepest container nesting [`parse_tlv_recursive`] follows. Real files
+/// nest about a dozen levels deep; capping at 64 turns hostile deeply nested
+/// files into a parse error instead of overflowing the stack (#496).
+pub const MAX_TLV_DEPTH: usize = 64;
+
+const TLV_WRAP: u64 = 1u64 << 32;
 
 /// Size of a record header: 2-byte tag + `u32` length.
 pub const HEADER_LEN: usize = 6;
@@ -204,16 +205,19 @@ fn parse_level<'a>(
     containers: &TagSet,
     depth: usize,
 ) -> Result<Vec<TlvNode<'a>>, SkpParseError> {
-    if depth > MAX_TLV_DEPTH {
-        return Err(
-            SkpParseError::new("TLV records nested too deeply", Stage::TlvWalk).at_offset(start),
-        );
-    }
     let mut elements = Vec::new();
     let mut pos = start;
     while let Some(h) = header_at(data, pos, end) {
         let body = pos + HEADER_LEN..pos + HEADER_LEN + h.size;
         let children = if containers.contains(h.tag) && h.size > 0 {
+            if depth >= MAX_TLV_DEPTH {
+                return Err(SkpParseError::new(
+                    format!("TLV records nest deeper than {MAX_TLV_DEPTH} levels"),
+                    Stage::TlvWalk,
+                )
+                .with_tag(h.tag)
+                .at_offset(pos));
+            }
             parse_level(data, body.start, body.end, containers, depth + 1)?
         } else {
             Vec::new()
@@ -233,6 +237,174 @@ fn parse_level<'a>(
         pos += HEADER_LEN + h.size;
     }
     Ok(elements)
+}
+
+/// Rejects a top-level range whose record declares more bytes than remain
+/// (#498, #588). Nested containers stay lenient because some real files carry
+/// trailing non-record bytes inside containers.
+pub fn require_complete_top_level(
+    data: &[u8],
+    start: usize,
+    end: usize,
+) -> Result<(), SkpParseError> {
+    let end = end.min(data.len());
+    let mut pos = start;
+    while pos + HEADER_LEN <= end {
+        let tag = Tag([data[pos], data[pos + 1]]);
+        let size = read_u32(data, pos + 2).unwrap_or(0) as usize;
+        if size > end - pos - HEADER_LEN {
+            return Err(SkpParseError::new(
+                format!(
+                    "model.dat is truncated: the top-level record declares {size} \
+                     bytes but only {} remain",
+                    end - pos - HEADER_LEN
+                ),
+                Stage::TlvWalk,
+            )
+            .with_tag(tag)
+            .at_offset(pos));
+        }
+        pos += HEADER_LEN + size;
+    }
+    Ok(())
+}
+
+/// Offset and payload size of a single TLV record header for `>= 4 GiB`
+/// length-wrap recovery.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct WideHeader {
+    pub offset: u64,
+    pub size: u64,
+}
+
+struct ModelScan<T, L> {
+    end: u64,
+    stored_root_end: u64,
+    stored_parent_end: u64,
+    contradicts_stored_lengths: bool,
+    pos: u64,
+    tag: T,
+    length: L,
+}
+
+impl<T, L> ModelScan<T, L>
+where
+    T: FnMut(u64) -> u16,
+    L: FnMut(u64) -> u32,
+{
+    fn crosses(pos: u64, size: u64, limit: u64) -> bool {
+        pos <= limit && limit - pos >= 6 && size > limit - pos - 6
+    }
+
+    fn checked_length(&mut self) -> u64 {
+        let size = u64::from((self.length)(self.pos));
+        if Self::crosses(self.pos, size, self.stored_root_end)
+            || Self::crosses(self.pos, size, self.stored_parent_end)
+        {
+            self.contradicts_stored_lengths = true;
+        }
+        size
+    }
+
+    fn has(&mut self, expected: u16) -> bool {
+        self.end - self.pos >= 6 && (self.tag)(self.pos) == expected
+    }
+
+    fn advance(&mut self) -> bool {
+        if self.end - self.pos < 6 {
+            return false;
+        }
+        let size = self.checked_length();
+        if size > self.end - self.pos - 6 {
+            return false;
+        }
+        self.pos += 6 + size;
+        true
+    }
+
+    fn append_range(&mut self, records: &mut Vec<WideHeader>, begin: u64, stop: u64) {
+        let mut p = begin;
+        while p < stop {
+            let size = u64::from((self.length)(p));
+            records.push(WideHeader { offset: p, size });
+            p += 6 + size;
+        }
+    }
+}
+
+/// Disambiguates a `>= 4 GiB` `model.dat` whose outer `F401` 32-bit length
+/// wrapped modulo `2^32`.
+pub fn wrapped_model_records<T, L>(end: u64, mut tag: T, mut length: L) -> Option<Vec<WideHeader>>
+where
+    T: FnMut(u64) -> u16,
+    L: FnMut(u64) -> u32,
+{
+    if end < 6 || end - 6 < TLV_WRAP || tag(0) != 0x01f4 || length(0) != (end - 6) as u32 {
+        return None;
+    }
+    let stored_root_end = 6 + u64::from(length(0));
+    let mut scan = ModelScan {
+        end,
+        stored_root_end,
+        stored_parent_end: stored_root_end,
+        contradicts_stored_lengths: false,
+        pos: 6,
+        tag,
+        length,
+    };
+    while !scan.has(0x01f9) {
+        if !scan.advance() {
+            return None;
+        }
+    }
+    let catalog = scan.pos;
+    let mut wrappers = [0u64; 3];
+    for (slot, expected) in wrappers.iter_mut().zip([0x01f9u16, 0x1770, 0x1771]) {
+        if !scan.has(expected) {
+            return None;
+        }
+        *slot = scan.pos;
+        let size = scan.checked_length();
+        if scan.pos <= scan.stored_parent_end
+            && scan.stored_parent_end - scan.pos >= 6
+            && size <= scan.stored_parent_end - scan.pos - 6
+        {
+            scan.stored_parent_end = scan.pos + 6 + size;
+        }
+        scan.pos += 6;
+        if scan.has(0x0063) && !scan.advance() {
+            return None;
+        }
+    }
+    let definitions = scan.pos;
+    while scan.has(0x157c) {
+        if !scan.advance() {
+            return None;
+        }
+    }
+    let entities = scan.pos;
+    if definitions == entities || !scan.has(0x01f6) {
+        return None;
+    }
+    for offset in wrappers {
+        if (scan.length)(offset) != (entities - offset - 6) as u32 {
+            return None;
+        }
+    }
+    scan.stored_parent_end = scan.stored_root_end;
+    while scan.pos < end {
+        if !scan.advance() {
+            return None;
+        }
+    }
+    if !scan.contradicts_stored_lengths {
+        return None;
+    }
+    let mut records = Vec::new();
+    scan.append_range(&mut records, 6, catalog);
+    scan.append_range(&mut records, definitions, entities);
+    scan.append_range(&mut records, entities, end);
+    Some(records)
 }
 
 /// `_flat_headers`: the direct-child headers in `data[start..end]`,
@@ -271,7 +443,50 @@ pub fn iter_top_level<'a, 's>(
     end: usize,
     containers: &'s TagSet,
 ) -> TopLevel<'a, 's> {
-    let mut headers = flat_headers(data, start, end);
+    let clamped_end = end.min(data.len());
+    if start == 0
+        && clamped_end == data.len()
+        && (data.len() as u64) >= TLV_WRAP + HEADER_LEN as u64
+    {
+        if let Some(wrapped) = wrapped_model_records(
+            data.len() as u64,
+            |p| u16::from_le_bytes([data[p as usize], data[p as usize + 1]]),
+            |p| read_u32(data, p as usize + 2).unwrap_or(0),
+        ) {
+            let expanded: Vec<(Header, usize)> = wrapped
+                .into_iter()
+                .map(|w| {
+                    let off = w.offset as usize;
+                    (
+                        Header {
+                            tag: Tag([data[off], data[off + 1]]),
+                            offset: off,
+                            size: w.size as usize,
+                        },
+                        1,
+                    )
+                })
+                .collect();
+            return TopLevel {
+                data,
+                containers,
+                total: expanded.len(),
+                headers: expanded.into_iter().enumerate(),
+                initial_err: None,
+            };
+        }
+    }
+    if let Err(err) = require_complete_top_level(data, start, clamped_end) {
+        return TopLevel {
+            data,
+            containers,
+            total: 0,
+            headers: Vec::new().into_iter().enumerate(),
+            initial_err: Some(err),
+        };
+    }
+    let mut headers = flat_headers(data, start, clamped_end);
+    let mut base_depth = 0usize;
     if let [only] = headers[..] {
         if only.tag == F401 {
             headers = flat_headers(
@@ -279,6 +494,7 @@ pub fn iter_top_level<'a, 's>(
                 only.offset + HEADER_LEN,
                 only.offset + HEADER_LEN + only.size,
             );
+            base_depth = 1;
         }
     }
     let mut expanded = Vec::with_capacity(headers.len());
@@ -287,8 +503,12 @@ pub fn iter_top_level<'a, 's>(
             .then(|| unwrap_definitions_container(data, h))
             .flatten()
         {
-            Some(defs) => expanded.extend(defs),
-            None => expanded.push(h),
+            Some(defs) => {
+                // F901 -> 7017 -> 7117 unwrapped 3 container levels.
+                let def_depth = base_depth + 3;
+                expanded.extend(defs.into_iter().map(|d| (d, def_depth)));
+            }
+            None => expanded.push((h, base_depth)),
         }
     }
     TopLevel {
@@ -296,6 +516,7 @@ pub fn iter_top_level<'a, 's>(
         containers,
         total: expanded.len(),
         headers: expanded.into_iter().enumerate(),
+        initial_err: None,
     }
 }
 
@@ -303,8 +524,9 @@ pub fn iter_top_level<'a, 's>(
 pub struct TopLevel<'a, 's> {
     data: &'a [u8],
     containers: &'s TagSet,
-    headers: std::iter::Enumerate<std::vec::IntoIter<Header>>,
+    headers: std::iter::Enumerate<std::vec::IntoIter<(Header, usize)>>,
     total: usize,
+    initial_err: Option<SkpParseError>,
 }
 
 impl TopLevel<'_, '_> {
@@ -318,9 +540,12 @@ impl<'a> Iterator for TopLevel<'a, '_> {
     type Item = Result<(usize, usize, TlvNode<'a>), SkpParseError>;
 
     fn next(&mut self) -> Option<Self::Item> {
-        for (index, h) in self.headers.by_ref() {
+        if let Some(err) = self.initial_err.take() {
+            return Some(Err(err));
+        }
+        for (index, (h, depth)) in self.headers.by_ref() {
             let end = h.offset + HEADER_LEN + h.size;
-            match parse_tlv_recursive(self.data, h.offset, end, self.containers) {
+            match parse_level(self.data, h.offset, end, self.containers, depth) {
                 Ok(nodes) => {
                     if let Some(node) = nodes.into_iter().next() {
                         return Some(Ok((index, self.total, node)));

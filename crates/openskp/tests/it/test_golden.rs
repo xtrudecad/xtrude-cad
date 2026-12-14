@@ -1,10 +1,11 @@
 // SPDX-License-Identifier: MIT
 // SPDX-FileCopyrightText: 2024-2026 Ahsan Mehmood
 // SPDX-FileCopyrightText: 2026 The Xtrude CAD Authors (see AUTHORS)
-//! Golden parses: every upstream fixture parses to the model Python
-//! OpenSKP parsed (with the Python code's `CDimensionLinear` fix), field
-//! for field and in the same order. The expected dumps are frozen
-//! references (UPSTREAM.md, Golden parses).
+//! Golden parses: every upstream fixture parses to its canonical reference
+//! dump (originally Python OpenSKP at `291700bc`, updated on 2026-12-14 for
+//! the `v1.8.0` + `#840` port and checked against upstream's Rust reader),
+//! field for field and in the same order. The expected dumps are frozen
+//! references again from that state (UPSTREAM.md, Golden parses).
 
 use crate::common;
 

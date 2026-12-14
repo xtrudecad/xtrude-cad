@@ -34,7 +34,7 @@ use indexmap::IndexMap;
 
 use crate::container::MAGIC;
 use crate::errors::{SkpParseError, Stage};
-use crate::model::{AttrDicts, AttrValue, Point, Texture};
+use crate::model::{AttrDicts, AttrValue, Point, Style, Texture};
 use crate::parsed::{
     root_definition, ArcParams, GeometryBuilder, Parsed, RawConstructionLine, RawDefinition,
     RawDimension, RawFace, RawInstance, RawMaterial, RawPage, RawSectionPlane, RawText,
@@ -112,9 +112,18 @@ fn parse_err<T>(msg: impl Into<String>) -> R<T> {
 /// The UTF-16 string record marker.
 pub const STR_MARKER: &[u8; 3] = b"\xff\xfe\xff";
 
-/// How deeply records may nest. Python stops a hostile file with a
-/// `RecursionError` at about 1000 frames, three or more per record.
-const MAX_DEPTH: usize = 250;
+/// Deepest nested archive object or attribute array (`#557`).
+const MAX_DEPTH: usize = 64;
+
+/// SketchUp 4+: entities gain attribute-container pointers, 7/8-byte draw
+/// blocks, layer counts, and longer tails.
+const FIRST_V4: i64 = 4;
+/// SketchUp 6+: texture images become first-class `CDib` objects.
+const FIRST_DIB_OBJECT: i64 = 6;
+/// SketchUp 5+: instances and groups carry a name string.
+const FIRST_NAMED_INSTANCE: i64 = 5;
+/// SketchUp 2020+: `CCustomLineStyle` writes one entity preamble instead of two.
+const FIRST_SINGLE_PREAMBLE_LINE_STYLE: i64 = 20;
 
 // ── byte cursor ─────────────────────────────────────────────────────────
 
@@ -300,6 +309,7 @@ pub struct TextureBlock {
     pub opacity: f64,
     pub use_opacity: u8,
     pub tex_dib: Option<i64>,
+    pub tex_data: Option<Vec<u8>>,
     pub tex_w: f64,
     pub tex_h: f64,
     pub tex_file: String,
@@ -314,6 +324,27 @@ pub type AttrChild = (Option<Rc<str>>, Option<Rc<Obj>>);
 
 /// A connection's anchored entity and its two path lists.
 pub type ConnectionPaths = (Option<i64>, Vec<Option<i64>>, Vec<Option<i64>>);
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct PathEntry {
+    pub slot: i64,
+    pub walker: bool,
+}
+
+#[derive(Debug, Clone, PartialEq)]
+pub struct DimConnection {
+    pub kind: u32,
+    pub target: PathEntry,
+    pub path: Vec<PathEntry>,
+    pub params: Point,
+}
+
+#[derive(Debug, Clone, PartialEq)]
+pub struct FaceAnchor {
+    pub face: i64,
+    pub path: Vec<i64>,
+    pub params: Point,
+}
 
 /// A decoded record (Python's `{'k': …}` dicts).
 #[derive(Debug, Clone, PartialEq)]
@@ -357,6 +388,11 @@ pub enum Obj {
         name: String,
         hidden: u8,
         rgba: [u8; 4],
+    },
+    LineStyle {
+        name: String,
+        pattern: String,
+        values: [f64; 3],
     },
     Material {
         name: String,
@@ -406,6 +442,8 @@ pub enum Obj {
         db: DrawBase,
         text: String,
         connect: (Option<i64>, Option<i64>),
+        conn1: Option<DimConnection>,
+        conn2: Option<DimConnection>,
         offset: f64,
         a: Option<Point>,
         b: Option<Point>,
@@ -415,6 +453,9 @@ pub enum Obj {
         text: String,
         p: Option<Point>,
         lp: Option<Point>,
+        vertex: Option<i64>,
+        vertex_path: Vec<PathEntry>,
+        face_anchor: Option<FaceAnchor>,
     },
     Definition {
         name: String,
@@ -422,6 +463,7 @@ pub enum Obj {
         ents: Vec<Ent>,
         faces_camera: bool,
         shadows_face_sun: bool,
+        is_group: bool,
     },
     Instance {
         db: DrawBase,
@@ -480,10 +522,13 @@ pub struct Archive<'d> {
     pub has_pid: bool,
     pub slots: IndexMap<i64, Slot>,
     pub class_slot: HashMap<String, i64>,
+    first_class_slot: HashMap<String, i64>,
     pub next_slot: i64,
     /// Slots below this are the unwalked region before the model.
     pub walk_base: i64,
     current_loop: Option<i64>,
+    current_obj_slot: Option<i64>,
+    seen_line_style: bool,
     in_entity_list: bool,
     /// Burned store-map indices (see `register_burn`): `(file band
     /// start, width)` per event, their total, and the walker slot right
@@ -492,6 +537,8 @@ pub struct Archive<'d> {
     cum_delta: i64,
     annot_watermark: Option<i64>,
     burn_stack: Vec<i64>,
+    root_stopped_early: bool,
+    pub unread_root_entities: usize,
     /// The construction-line trailing block length, calibrated on the
     /// file's first guide line.
     cline_tail: Option<usize>,
@@ -509,14 +556,19 @@ impl<'d> Archive<'d> {
             has_pid: ver >= 17,
             slots: IndexMap::new(),
             class_slot: HashMap::new(),
+            first_class_slot: HashMap::new(),
             next_slot: 0,
             walk_base: 0,
             current_loop: None,
+            current_obj_slot: None,
+            seen_line_style: false,
             in_entity_list: false,
             burns: Vec::new(),
             cum_delta: 0,
             annot_watermark: None,
             burn_stack: Vec::new(),
+            root_stopped_early: false,
+            unread_root_entities: 0,
             cline_tail: None,
             depth: 0,
         }
@@ -562,6 +614,9 @@ impl<'d> Archive<'d> {
                 schema: Some(schema),
             });
             self.class_slot.insert(name.to_string(), slot);
+            self.first_class_slot
+                .entry(name.to_string())
+                .or_insert(slot);
             return self.new_obj(r, name);
         }
         if tag & 0x8000 != 0 {
@@ -615,7 +670,10 @@ impl<'d> Archive<'d> {
             ));
         }
         self.depth += 1;
+        let prev_slot = self.current_obj_slot;
+        self.current_obj_slot = Some(slot);
         let value = read_class(self, r, &name);
+        self.current_obj_slot = prev_slot;
         self.depth -= 1;
         let value = Rc::new(value?);
         self.slots.insert(
@@ -671,6 +729,214 @@ impl<'d> Archive<'d> {
     fn is_class(&self, slot: i64) -> bool {
         matches!(self.slots.get(&slot), Some(Slot::Class { .. }))
     }
+
+    fn clayer_record_at(&self, at: usize, unmatched_class_ref: bool) -> bool {
+        let Ok(tag) = u16_at(self.data, at) else {
+            return false;
+        };
+        if tag == 0xFFFF
+            && at + 12 <= self.data.len()
+            && u16_at(self.data, at + 4).ok() == Some(6)
+            && &self.data[at + 6..at + 12] == b"CLayer"
+        {
+            return true;
+        }
+        if let Some(&lay_cs) = self.class_slot.get("CLayer") {
+            if is_class_ref(self.data, at, lay_cs) {
+                return true;
+            }
+        }
+        unmatched_class_ref && (tag & 0x8000) != 0 && tag != 0xFFFF
+    }
+
+    /// Reads an inline `CCustomLineStyle` record (new-class, class-ref, or
+    /// back-ref) right after a `CLayer` tail (#514), including during the
+    /// slot-base probe (`walk_base >= 1 << 20`).
+    fn read_clayer_line_style(&mut self, r: &mut Cursor<'d>) -> R<()> {
+        if r.pos + 2 > self.data.len() {
+            return Ok(());
+        }
+        let tag = r.peek_u16()?;
+        let cls = "CCustomLineStyle";
+        let probing = self.walk_base >= (1 << 20);
+        if tag == 0xFFFF {
+            let at = r.pos + 4;
+            if u16_at(self.data, at).ok() != Some(cls.len() as u16)
+                || self.data.get(at + 2..at + 2 + cls.len()) != Some(cls.as_bytes())
+            {
+                return Ok(());
+            }
+        } else if tag & 0x8000 != 0 {
+            let mut cs = self.class_slot.get(cls).copied();
+            if let (Some(c), Some(&lay), Some(&lay0)) = (
+                cs,
+                self.class_slot.get("CLayer"),
+                self.first_class_slot.get("CLayer"),
+            ) {
+                cs = Some(c + (lay - lay0));
+            }
+            if cs != Some(i64::from(tag & 0x7FFF)) {
+                return Ok(());
+            }
+        } else if tag == 0 || tag == 0x7FFF {
+            return Ok(());
+        } else if probing {
+            if !self.seen_line_style {
+                return Ok(());
+            }
+        } else {
+            let is_style = matches!(
+                self.slots.get(&i64::from(tag)),
+                Some(Slot::Obj { name, .. }) if &**name == cls
+            );
+            if !is_style {
+                return Ok(());
+            }
+        }
+        self.read_object(r, Some(cls))?;
+        Ok(())
+    }
+
+    /// Some v18 zero-material files (custom tag listed before `Layer0`) write
+    /// 12 zero bytes + u32 after a colour `CLayer` tail, followed by another
+    /// `CLayer`. Skip those 16 bytes only when a `CLayer` follows.
+    fn skip_clayer_colour_ext(&self, r: &mut Cursor<'d>) {
+        let (pad, ext) = (12usize, 16usize);
+        if r.pos + ext + 2 > self.data.len() {
+            return;
+        }
+        if self.data[r.pos..r.pos + pad].iter().any(|&b| b != 0) {
+            return;
+        }
+        if self.clayer_record_at(r.pos + ext, true) {
+            r.pos += ext;
+        }
+    }
+
+    /// v18 template `Layer0` after a custom tag: `<parent u16><active u16><dc u32>`.
+    /// Consume `parent` only when both u16s are already `CLayer` objects and a
+    /// `CComponentDefinition` does not already start immediately after
+    /// `<anchor u16><def_count u32>` (#534).
+    fn skip_clayer_parent_ref(&self, r: &mut Cursor<'d>, self_slot: Option<i64>) {
+        let Some(self_slot) = self_slot else {
+            return;
+        };
+        if r.pos + 4 > self.data.len() {
+            return;
+        }
+        let Ok(a) = u16_at(self.data, r.pos) else {
+            return;
+        };
+        let Ok(b) = u16_at(self.data, r.pos + 2) else {
+            return;
+        };
+        let (a, b) = (i64::from(a), i64::from(b));
+        if a == 0 || (a & 0x8000) != 0 || a == 0x7FFF || a == self_slot {
+            return;
+        }
+        if b == 0 || (b & 0x8000) != 0 || b == 0x7FFF {
+            return;
+        }
+        let is_layer_obj = |s: i64| {
+            matches!(
+                self.slots.get(&s),
+                Some(Slot::Obj { name, .. }) if &**name == "CLayer"
+            )
+        };
+        if !is_layer_obj(a) || !is_layer_obj(b) {
+            return;
+        }
+        if r.pos + 6 < self.data.len() && definition_starts_at(self, r.pos + 6) {
+            return;
+        }
+        r.pos += 2;
+    }
+
+    /// Extra `CLayer` records past the declared `layer_count`.
+    fn collect_trailing_layers(
+        &mut self,
+        r: &mut Cursor<'d>,
+        mut slots_out: Option<&mut Vec<Option<i64>>>,
+        mut layers_out: Option<&mut Vec<(Option<i64>, Rc<Obj>)>>,
+        unmatched_class_ref: bool,
+    ) -> R<()> {
+        while r.pos + 2 <= self.data.len() {
+            let tag = r.peek_u16()?;
+            if tag == 0 {
+                r.pos += 2;
+                continue;
+            }
+            if !self.clayer_record_at(r.pos, unmatched_class_ref) {
+                break;
+            }
+            let (s, _, v) = self.read_object(r, Some("CLayer"))?;
+            if let Some(v) = v {
+                if let Some(out) = slots_out.as_deref_mut() {
+                    out.push(s);
+                }
+                if let Some(out) = layers_out.as_deref_mut() {
+                    out.push((s, v));
+                }
+            }
+        }
+        Ok(())
+    }
+}
+
+/// True when the bytes at `at` begin a `CComponentDefinition` record.
+fn definition_starts_at(ar: &Archive, at: usize) -> bool {
+    let data = ar.data;
+    if data.get(at..at + 2) == Some(&[0xFF, 0xFF])
+        && data.get(at + 6..at + 26) == Some(b"CComponentDefinition")
+    {
+        return true;
+    }
+    ar.class_slot
+        .get("CComponentDefinition")
+        .is_some_and(|&def_cls| is_class_ref(data, at, def_cls))
+}
+
+/// SketchUp 2020 layout of a model with no definitions and no root entities
+/// (#486): an empty string record within 12 bytes of `count_pos`, followed by
+/// 13 zero bytes and a zero u32 root count.
+fn v20_filler_before_empty_root(data: &[u8], count_pos: usize) -> Option<usize> {
+    let stop = (count_pos + 12).min(data.len().saturating_sub(3));
+    let mut marker_at = None;
+    for i in count_pos..stop {
+        if data.get(i..i + 3) == Some(&STR_MARKER[..]) {
+            marker_at = Some(i);
+            break;
+        }
+    }
+    let i = marker_at?;
+    if *data.get(i + 3)? != 0 {
+        return None;
+    }
+    let root_count_at = i + 4 + 13;
+    if root_count_at + 4 > data.len() {
+        return None;
+    }
+    if data[i + 3..root_count_at + 4].iter().any(|&b| b != 0) {
+        return None;
+    }
+    Some(root_count_at)
+}
+
+/// Anchors a definition's 16-byte GUID on the `STR_MARKER` that must follow
+/// it, searching nearest offset first in both directions within 4 bytes (#377).
+pub fn reanchor_on_string_marker(data: &[u8], pos: usize) -> usize {
+    if data.get(pos + 16..pos + 19) == Some(&STR_MARKER[..]) {
+        return pos;
+    }
+    for skip in [-1isize, 1, -2, 2, -3, 3, -4, 4] {
+        let Some(at) = pos.checked_add_signed(skip) else {
+            continue;
+        };
+        if data.get(at + 16..at + 19) == Some(&STR_MARKER[..]) {
+            return at;
+        }
+    }
+    pos
 }
 
 /// `_plausible_list_tag`: can the u16 at `at` start an object read?
@@ -772,6 +1038,7 @@ fn is_known_class(name: &str) -> bool {
             | "CSkFont"
             | "CDimensionLinear"
             | "CText"
+            | "CCustomLineStyle"
     )
 }
 
@@ -789,7 +1056,7 @@ fn read_class<'d>(ar: &mut Archive<'d>, r: &mut Cursor<'d>, name: &str) -> R<Obj
         "CDib" => read_dib(r),
         "CAttributeContainer" => read_attr_container(ar, r),
         "CAttributeNamed" => read_attr_named(ar, r),
-        "CCamera" => read_camera(r),
+        "CCamera" => read_camera(ar, r),
         "CThumbnail" => read_thumbnail(ar, r),
         "CRelationship" => read_relationship(ar, r),
         "CComponentDefinition" => read_definition(ar, r),
@@ -802,14 +1069,15 @@ fn read_class<'d>(ar: &mut Archive<'d>, r: &mut Cursor<'d>, name: &str) -> R<Obj
         "CSkFont" => read_skfont(ar, r),
         "CDimensionLinear" => read_dimlinear(ar, r),
         "CText" => read_text(ar, r),
+        "CCustomLineStyle" => read_customlinestyle(ar, r),
         _ => parse_err(format!("no reader for class {name} {}", r.ctx())),
     }
 }
 
 /// `_preamble`: the attribute pointer, plus the persistent-id mask and
-/// bytes on 2017+. Returns the attribute container.
-fn preamble<'d>(ar: &mut Archive<'d>, r: &mut Cursor<'d>) -> R<Option<Rc<Obj>>> {
-    let (_, _, attrs) = ar.read_object(r, Some("CAttributeContainer"))?;
+/// bytes on 2017+. Returns `(slot, attrs)`.
+fn preamble<'d>(ar: &mut Archive<'d>, r: &mut Cursor<'d>) -> R<(Option<i64>, Option<Rc<Obj>>)> {
+    let (slot, _, attrs) = ar.read_object(r, Some("CAttributeContainer"))?;
     if ar.has_pid {
         let mask = r.u8()?;
         for bit in 0..8 {
@@ -818,14 +1086,32 @@ fn preamble<'d>(ar: &mut Archive<'d>, r: &mut Cursor<'d>) -> R<Option<Rc<Obj>>> 
             }
         }
     }
-    Ok(attrs)
+    Ok((slot, attrs))
+}
+
+/// `preamble` for entity types that carry no attribute-container pointer in
+/// SketchUp 3: vertex, loop, edge-use, curve, arc-curve, font, material, layer.
+fn early_preamble<'d>(
+    ar: &mut Archive<'d>,
+    r: &mut Cursor<'d>,
+) -> R<(Option<i64>, Option<Rc<Obj>>)> {
+    if ar.ver < FIRST_V4 {
+        return Ok((None, None));
+    }
+    preamble(ar, r)
 }
 
 /// `_drawbase`. The layer is normally a u16 id, but an entity can carry
 /// it BY OBJECT (an inline `CLayer` on first use, an escaped back-ref
 /// later); the id is then the default 0.
 fn drawbase<'d>(ar: &mut Archive<'d>, r: &mut Cursor<'d>) -> R<DrawBase> {
-    let b = r.raw(8);
+    let b = r.raw(if ar.ver < FIRST_V4 {
+        5
+    } else if ar.ver < 5 {
+        7
+    } else {
+        8
+    });
     let lay_cls = ar.class_slot.get("CLayer").copied();
     let tag = r.peek_u16()?;
     let layer = if lay_cls.is_some_and(|c| i64::from(tag) == (0x8000 | c)) {
@@ -841,6 +1127,15 @@ fn drawbase<'d>(ar: &mut Archive<'d>, r: &mut Cursor<'d>) -> R<DrawBase> {
     } else {
         r.u16()?
     };
+    if ar.ver < FIRST_V4 {
+        return Ok(DrawBase {
+            mat: 0,
+            hidden: 0,
+            soft: 0,
+            smooth: 0,
+            layer,
+        });
+    }
     let mat = u16_at(b, 0)?;
     let byte = |i: usize| {
         b.get(i)
@@ -857,15 +1152,29 @@ fn drawbase<'d>(ar: &mut Archive<'d>, r: &mut Cursor<'d>) -> R<DrawBase> {
 }
 
 fn read_vertex<'d>(ar: &mut Archive<'d>, r: &mut Cursor<'d>) -> R<Obj> {
-    preamble(ar, r)?;
+    early_preamble(ar, r)?;
     Ok(Obj::Vertex { xyz: r.f64s()? })
 }
 
 fn read_edge<'d>(ar: &mut Archive<'d>, r: &mut Cursor<'d>) -> R<Obj> {
     preamble(ar, r)?;
     let db = drawbase(ar, r)?;
-    let (s1, _, _) = ar.read_object(r, Some("CVertex"))?;
-    let (s2, _, _) = ar.read_object(r, Some("CVertex"))?;
+    let (s1, n1, _) = ar.read_object(r, Some("CVertex"))?;
+    if n1.as_deref() != Some("CVertex") {
+        return parse_err(format!(
+            "edge vertex pointer resolved to {} {}",
+            n1.as_deref().unwrap_or("None"),
+            r.ctx()
+        ));
+    }
+    let (s2, n2, _) = ar.read_object(r, Some("CVertex"))?;
+    if n2.as_deref() != Some("CVertex") {
+        return parse_err(format!(
+            "edge vertex pointer resolved to {} {}",
+            n2.as_deref().unwrap_or("None"),
+            r.ctx()
+        ));
+    }
     let (cs, cn, cv) = ar.read_object(r, None)?;
     if !matches!(cn.as_deref(), None | Some("CCurve" | "CArcCurve")) {
         return parse_err(format!(
@@ -885,8 +1194,25 @@ fn read_edge<'d>(ar: &mut Archive<'d>, r: &mut Cursor<'d>) -> R<Obj> {
     })
 }
 
+fn read_curve_v3_edges<'d>(ar: &mut Archive<'d>, r: &mut Cursor<'d>) -> R<()> {
+    for _ in 0..2 {
+        let (_, en, _) = ar.read_object(r, Some("CEdge"))?;
+        if !matches!(en.as_deref(), None | Some("CEdge")) {
+            return parse_err(format!(
+                "curve edge pointer resolved to {} {}",
+                en.as_deref().unwrap_or("None"),
+                r.ctx()
+            ));
+        }
+    }
+    Ok(())
+}
+
 fn read_curve<'d>(ar: &mut Archive<'d>, r: &mut Cursor<'d>) -> R<Obj> {
-    preamble(ar, r)?;
+    early_preamble(ar, r)?;
+    if ar.ver < FIRST_V4 {
+        read_curve_v3_edges(ar, r)?;
+    }
     r.u8()?;
     Ok(Obj::Curve { n: r.u32()? })
 }
@@ -894,7 +1220,10 @@ fn read_curve<'d>(ar: &mut Archive<'d>, r: &mut Cursor<'d>) -> R<Obj> {
 /// `_read_arccurve` (schema 3): `center[3], normal[3], x_axis[3],
 /// start_angle, end_angle, y_axis[3]`.
 fn read_arccurve<'d>(ar: &mut Archive<'d>, r: &mut Cursor<'d>) -> R<Obj> {
-    preamble(ar, r)?;
+    early_preamble(ar, r)?;
+    if ar.ver < FIRST_V4 {
+        read_curve_v3_edges(ar, r)?;
+    }
     r.raw(5);
     let v: [f64; 14] = r.f64s()?;
     Ok(Obj::ArcCurve(ArcParams {
@@ -921,7 +1250,7 @@ fn register_burn(ar: &mut Archive, delta: i64) {
 }
 
 fn read_edgeuse<'d>(ar: &mut Archive<'d>, r: &mut Cursor<'d>) -> R<Obj> {
-    preamble(ar, r)?;
+    early_preamble(ar, r)?;
     let (es, _, _) = ar.read_object(r, Some("CEdge"))?;
     let sense = r.u8()?;
     // The parent-loop back-ref, read as a RAW file index: the alignment
@@ -965,7 +1294,7 @@ fn read_loop<'d>(ar: &mut Archive<'d>, r: &mut Cursor<'d>) -> R<Obj> {
     let my_slot = ar.next_slot - 1;
     let prev = ar.current_loop;
     ar.current_loop = Some(my_slot);
-    preamble(ar, r)?;
+    early_preamble(ar, r)?;
     r.raw(2);
     let mut uses = Vec::new();
     loop {
@@ -982,8 +1311,12 @@ fn read_loop<'d>(ar: &mut Archive<'d>, r: &mut Cursor<'d>) -> R<Obj> {
 }
 
 fn read_face<'d>(ar: &mut Archive<'d>, r: &mut Cursor<'d>) -> R<Obj> {
-    let attrs = preamble(ar, r)?;
-    let db = drawbase(ar, r)?;
+    let (attrs_slot, mut attrs) = preamble(ar, r)?;
+    let mut db = drawbase(ar, r)?;
+    if ar.ver < FIRST_V4 && matches!(attrs.as_deref(), Some(Obj::Material { .. })) {
+        db.mat = attrs_slot.unwrap_or(0) as u16;
+        attrs = None;
+    }
     let plane = r.f64s()?;
     let nloops = r.u32()?;
     if nloops > 10000 {
@@ -1042,6 +1375,9 @@ fn read_typed<'d>(ar: &mut Archive<'d>, r: &mut Cursor<'d>, t: u8) -> R<AttrValu
             if n > 100_000 {
                 return parse_err(format!("implausible attr array count {}", r.ctx()));
             }
+            if (n as usize) > r.data.len().saturating_sub(r.pos) {
+                return Err(LegacyError::Struct("legacy archive truncated".into()));
+            }
             if ar.depth >= MAX_DEPTH {
                 return Err(LegacyError::Fatal(
                     "maximum recursion depth exceeded".into(),
@@ -1085,7 +1421,9 @@ fn read_attr_named<'d>(ar: &mut Archive<'d>, r: &mut Cursor<'d>) -> R<Obj> {
         let v = read_typed(ar, r, t)?;
         entries.insert(key, v);
     }
-    r.u32()?;
+    if ar.ver >= 7 {
+        r.u32()?;
+    }
     Ok(Obj::Dict { name, entries })
 }
 
@@ -1094,7 +1432,7 @@ fn rgba4(b: &[u8]) -> [u8; 4] {
 }
 
 fn read_layer<'d>(ar: &mut Archive<'d>, r: &mut Cursor<'d>) -> R<Obj> {
-    preamble(ar, r)?;
+    early_preamble(ar, r)?;
     let name = r.utf16()?;
     // Flags: 3 bytes on v16, 4 on v17+. (At the end of the data Python
     // spins here forever; this stops and fails on the string below.)
@@ -1110,6 +1448,8 @@ fn read_layer<'d>(ar: &mut Archive<'d>, r: &mut Cursor<'d>) -> R<Obj> {
         // CMaterial carries.
         let tex = texture_block(ar, r)?;
         r.raw(4);
+        ar.read_clayer_line_style(r)?;
+        ar.skip_clayer_parent_ref(r, ar.current_obj_slot);
         return Ok(Obj::Layer {
             name,
             hidden,
@@ -1118,18 +1458,50 @@ fn read_layer<'d>(ar: &mut Archive<'d>, r: &mut Cursor<'d>) -> R<Obj> {
     }
     let rgba = rgba4(r.raw(4));
     r.utf16()?;
-    r.raw(21);
+    r.raw(if ar.ver < FIRST_V4 { 17 } else { 21 });
+    ar.read_clayer_line_style(r)?;
+    ar.skip_clayer_colour_ext(r);
+    ar.skip_clayer_parent_ref(r, ar.current_obj_slot);
     Ok(Obj::Layer { name, hidden, rgba })
+}
+
+fn read_customlinestyle<'d>(ar: &mut Archive<'d>, r: &mut Cursor<'d>) -> R<Obj> {
+    early_preamble(ar, r)?;
+    if ar.ver < FIRST_SINGLE_PREAMBLE_LINE_STYLE {
+        early_preamble(ar, r)?;
+    }
+    let name = r.utf16()?;
+    let pattern = r.utf16()?;
+    let values = [r.f64()?, r.f64()?, r.f64()?];
+    ar.seen_line_style = true;
+    Ok(Obj::LineStyle {
+        name,
+        pattern,
+        values,
+    })
 }
 
 /// `_texture_block`: an embedded `CDib` plus the applied size, source file
 /// name, average colour and opacity.
 fn texture_block<'d>(ar: &mut Archive<'d>, r: &mut Cursor<'d>) -> R<TextureBlock> {
-    r.raw(if ar.ver >= 17 { 2 } else { 1 });
-    let (s, _, dib) = ar.read_object(r, Some("CDib"))?;
-    if !matches!(dib.as_deref(), Some(Obj::Dib { .. })) {
-        return parse_err(format!("texture object is not a dib {}", r.ctx()));
-    }
+    let (s, tex_data) = if ar.ver < FIRST_DIB_OBJECT {
+        let dib = read_dib(r)?;
+        let bytes = match dib {
+            Obj::Dib { data, .. } => Some(data),
+            _ => None,
+        };
+        (None, bytes)
+    } else {
+        // The texture is an entity in its own right: right after the u8 "has
+        // texture" flag it opens with a standard entity preamble (#396).
+        r.pos = r.pos.saturating_sub(1);
+        preamble(ar, r)?;
+        let (s, _, dib) = ar.read_object(r, Some("CDib"))?;
+        if !matches!(dib.as_deref(), Some(Obj::Dib { .. })) {
+            return parse_err(format!("texture object is not a dib {}", r.ctx()));
+        }
+        (s, None)
+    };
     // An optional u32 between the dib and the 2 x f64 applied size.
     let marker = find(r.data, STR_MARKER, r.pos, r.pos + 28);
     match marker.map(|m| m as i64 - r.pos as i64) {
@@ -1160,6 +1532,7 @@ fn texture_block<'d>(ar: &mut Archive<'d>, r: &mut Cursor<'d>) -> R<TextureBlock
         opacity,
         use_opacity,
         tex_dib: s,
+        tex_data,
         tex_w: w,
         tex_h: h,
         tex_file: fname,
@@ -1170,7 +1543,7 @@ fn texture_block<'d>(ar: &mut Archive<'d>, r: &mut Cursor<'d>) -> R<TextureBlock
 }
 
 fn read_material<'d>(ar: &mut Archive<'d>, r: &mut Cursor<'d>) -> R<Obj> {
-    preamble(ar, r)?;
+    early_preamble(ar, r)?;
     let name = r.utf16()?;
     let texflag = r.u16()?;
     if texflag == 0 {
@@ -1231,17 +1604,24 @@ fn read_ftc<'d>(ar: &mut Archive<'d>, r: &mut Cursor<'d>) -> R<Obj> {
     })
 }
 
-fn read_camera(r: &mut Cursor) -> R<Obj> {
+fn read_camera(ar: &Archive, r: &mut Cursor) -> R<Obj> {
     r.raw(137);
     r.u16()?;
     r.utf16()?;
-    r.raw(33);
+    r.raw(if ar.ver >= 6 { 33 } else { 10 });
     Ok(Obj::Camera)
 }
 
 fn read_thumbnail<'d>(ar: &mut Archive<'d>, r: &mut Cursor<'d>) -> R<Obj> {
     preamble(ar, r)?;
+    if ar.ver < FIRST_V4 {
+        r.raw(129);
+        return Ok(Obj::Thumbnail);
+    }
     ar.read_object(r, Some("CCamera"))?;
+    if ar.ver < 6 {
+        return Ok(Obj::Thumbnail);
+    }
     ar.read_object(r, Some("CDib"))?;
     Ok(Obj::Thumbnail)
 }
@@ -1291,6 +1671,15 @@ fn read_constructionline<'d>(ar: &mut Archive<'d>, r: &mut Cursor<'d>) -> R<Obj>
     let db = drawbase(ar, r)?;
     let point: Point = r.f64s()?;
     let direction: Point = r.f64s()?;
+    if ar.ver < FIRST_V4 {
+        return Ok(Obj::Cline {
+            db,
+            point,
+            direction,
+            start: None,
+            end: None,
+        });
+    }
     // Signed distances along `direction` where the visible segment starts
     // and ends; ±1e30 means unbounded.
     let [start_param, end_param] = r.f64s()?;
@@ -1367,18 +1756,56 @@ fn read_sectionplane<'d>(ar: &mut Archive<'d>, r: &mut Cursor<'d>) -> R<Obj> {
 }
 
 fn read_skfont<'d>(ar: &mut Archive<'d>, r: &mut Cursor<'d>) -> R<Obj> {
-    ar.read_object(r, Some("CAttributeContainer"))?;
-    if ar.has_pid {
-        let mask = r.u8()?;
-        r.raw(mask.count_ones() as usize);
+    if ar.ver >= FIRST_V4 {
+        ar.read_object(r, Some("CAttributeContainer"))?;
+        if ar.has_pid {
+            let mask = r.u8()?;
+            r.raw(mask.count_ones() as usize);
+        }
     }
     r.utf16()?;
-    r.raw(15);
+    r.raw(if ar.ver < FIRST_V4 { 6 } else { 15 });
     Ok(Obj::Font)
 }
 
 /// `_entity_ref`: a reference to an entity, which may point FORWARD of
 /// the walk; `None` for a null reference.
+/// `_entity_ref`: a reference to an entity, which may point FORWARD of
+/// the walk; `None` for a null reference. With `allow_inline`, an object MFC
+/// wrote in full here (first reference to it, e.g. `#474`) is read and
+/// registered, returning `walker: true`.
+fn entity_ref_full<'d>(
+    ar: &mut Archive<'d>,
+    r: &mut Cursor<'d>,
+    allow_inline: bool,
+) -> R<Option<PathEntry>> {
+    let start = r.pos;
+    let tag = r.u16()?;
+    if tag == 0 {
+        return Ok(None);
+    }
+    if tag == 0x7FFF {
+        let big = r.u32()?;
+        if big & 0x8000_0000 == 0 {
+            return Ok(Some(PathEntry {
+                slot: i64::from(big),
+                walker: false,
+            }));
+        }
+    } else if tag != 0xFFFF && tag & 0x8000 == 0 {
+        return Ok(Some(PathEntry {
+            slot: i64::from(tag),
+            walker: false,
+        }));
+    }
+    if !allow_inline {
+        return parse_err(format!("entity ref is a new object {}", r.ctx()));
+    }
+    r.pos = start;
+    let (slot, _, _) = ar.read_object(r, None)?;
+    Ok(slot.map(|slot| PathEntry { slot, walker: true }))
+}
+
 fn entity_ref(r: &mut Cursor) -> R<Option<i64>> {
     let tag = r.u16()?;
     if tag == 0 {
@@ -1400,7 +1827,7 @@ fn entity_ref(r: &mut Cursor) -> R<Option<i64>> {
 /// One reference of a dimension's instance path. MFC writes an object in
 /// full the first time anything points at it, so a dimension serialized
 /// before the group it is anchored in carries the whole group here.
-fn path_ref<'d>(ar: &mut Archive<'d>, r: &mut Cursor<'d>) -> R<Option<i64>> {
+fn path_ref_full<'d>(ar: &mut Archive<'d>, r: &mut Cursor<'d>) -> R<Option<PathEntry>> {
     let tag = r.peek_u16()?;
     let mut new = tag == 0xFFFF || (tag != 0x7FFF && tag & 0x8000 != 0);
     if tag == 0x7FFF {
@@ -1409,13 +1836,21 @@ fn path_ref<'d>(ar: &mut Archive<'d>, r: &mut Cursor<'d>) -> R<Option<i64>> {
     }
     if new {
         let (slot, _, _) = ar.read_object(r, None)?;
-        return Ok(slot);
+        return Ok(slot.map(|slot| PathEntry { slot, walker: true }));
     }
-    entity_ref(r)
+    Ok(entity_ref(r)?.map(|slot| PathEntry {
+        slot,
+        walker: false,
+    }))
 }
 
-/// A connection's anchored-entity reference and its two path lists.
-pub fn connection_paths<'d>(ar: &mut Archive<'d>, r: &mut Cursor<'d>) -> R<ConnectionPaths> {
+struct FullConnectionPaths {
+    extra: Option<i64>,
+    first: Vec<Option<PathEntry>>,
+    second: Vec<Option<PathEntry>>,
+}
+
+fn connection_paths_full<'d>(ar: &mut Archive<'d>, r: &mut Cursor<'d>) -> R<FullConnectionPaths> {
     let extra = entity_ref(r)?;
     let mut lists = [Vec::new(), Vec::new()];
     for list in &mut lists {
@@ -1424,47 +1859,101 @@ pub fn connection_paths<'d>(ar: &mut Archive<'d>, r: &mut Cursor<'d>) -> R<Conne
             return parse_err(format!("implausible dimension path length {}", r.ctx()));
         }
         for _ in 0..count {
-            list.push(path_ref(ar, r)?);
+            list.push(path_ref_full(ar, r)?);
         }
     }
-    let [p1, p2] = lists;
-    Ok((extra, p1, p2))
+    let [first, second] = lists;
+    Ok(FullConnectionPaths {
+        extra,
+        first,
+        second,
+    })
 }
 
-/// `CDimensionLinear`, reading the connections' instance paths (see the
-/// module docs). Connection blocks are `[.. u32 TYPE ..][u32 4][point3d]`:
-/// type 1 is a free point stored inline, type 2 anchored (zeroed).
+/// A connection's anchored-entity reference and its two path lists.
+pub fn connection_paths<'d>(ar: &mut Archive<'d>, r: &mut Cursor<'d>) -> R<ConnectionPaths> {
+    let full = connection_paths_full(ar, r)?;
+    Ok((
+        full.extra,
+        full.first.into_iter().map(|e| e.map(|x| x.slot)).collect(),
+        full.second.into_iter().map(|e| e.map(|x| x.slot)).collect(),
+    ))
+}
+
+/// `CDimensionLinear`, reading the connections' instance paths and full
+/// connection metadata (#474, #840).
 fn read_dimlinear<'d>(ar: &mut Archive<'d>, r: &mut Cursor<'d>) -> R<Obj> {
     preamble(ar, r)?;
     let db = drawbase(ar, r)?;
     let text = r.utf16()?;
-    ar.read_object(r, Some("CSkFont"))?;
-    let b37 = r.raw(37);
-    let c1 = entity_ref(r)?;
-    connection_paths(ar, r)?;
-    let b32 = r.raw(32);
-    let c2 = entity_ref(r)?;
-    connection_paths(ar, r)?;
-    let b72 = r.raw(72);
+    if ar.ver >= 6 {
+        ar.read_object(r, Some("CSkFont"))?;
+        r.raw(5);
+    }
+    let mut a = None;
+    let mut b = None;
+    let mut c1_flat = None;
+    let mut c2_flat = None;
+    let mut conn1 = None;
+    let mut conn2 = None;
+    for second in [false, true] {
+        let block = r.raw(32);
+        let conn_kind = u32_at(block, 0)?;
+        let params = vec3_at(block, 8)?;
+        let target = entity_ref_full(ar, r, true)?;
+        let paths = connection_paths_full(ar, r)?;
+        let mut point = None;
+        let mut flat_ref = None;
+        let mut conn = None;
+        if paths.extra.is_none() && paths.second.is_empty() {
+            if conn_kind == 1 {
+                if paths.first.is_empty() {
+                    point = Some(params);
+                }
+            } else if let Some(target_entry) = target {
+                if let Some(path) = paths.first.into_iter().collect::<Option<Vec<_>>>() {
+                    if path.is_empty() {
+                        flat_ref = Some(target_entry.slot);
+                    }
+                    conn = Some(DimConnection {
+                        kind: conn_kind,
+                        target: target_entry,
+                        path,
+                        params,
+                    });
+                }
+            }
+        }
+        if second {
+            b = point;
+            c2_flat = flat_ref;
+            conn2 = conn;
+        } else {
+            a = point;
+            c1_flat = flat_ref;
+            conn1 = conn;
+        }
+    }
+    let b72 = r.raw(if ar.ver >= 6 { 72 } else { 68 });
     let offset = f64_at(b72, 52)?;
-    let a = if u32_at(b37, 5)? == 1 {
-        Some(vec3_at(b37, 13)?)
-    } else {
-        None
-    };
-    let b = if u32_at(b32, 0)? == 1 {
-        Some(vec3_at(b32, 8)?)
-    } else {
-        None
-    };
     Ok(Obj::Dimension {
         db,
         text,
-        connect: (c1, c2),
+        connect: (c1_flat, c2_flat),
+        conn1,
+        conn2,
         offset,
         a,
         b,
     })
+}
+
+/// True when `data[pos..]` starts an anchored `CText` connection block
+/// (`[screen_x: f64][screen_y: f64][conn_kind: 2..=15][u32 4]`).
+fn anchored_text_connection(data: &[u8], pos: usize) -> bool {
+    pos + 24 <= data.len()
+        && u32_at(data, pos + 20).ok() == Some(4)
+        && u32_at(data, pos + 16).is_ok_and(|t| (2..=15).contains(&t))
 }
 
 /// `data[start:end]` with Python's negative-start wrap.
@@ -1483,40 +1972,95 @@ fn read_text<'d>(ar: &mut Archive<'d>, r: &mut Cursor<'d>) -> R<Obj> {
     preamble(ar, r)?;
     let db = drawbase(ar, r)?;
     ar.read_object(r, Some("CSkFont"))?;
+    let font_end = r.pos;
+    let anchored = anchored_text_connection(r.data, font_end);
+    let mut anchored_vertex = None;
+    let mut anchored_vertex_path = Vec::new();
+    let mut anchored_face = None;
+    if anchored {
+        let conn_kind = u32_at(r.data, font_end + 16)?;
+        let conn_params = vec3_at(r.data, font_end + 24)?;
+        r.raw(16 + 32);
+        let connect = entity_ref_full(ar, r, false)?;
+        let paths = connection_paths_full(ar, r)?;
+        if paths.extra.is_none() && paths.second.is_empty() {
+            if conn_kind == 2 {
+                if let (Some(target), Some(path)) =
+                    (connect, paths.first.into_iter().collect::<Option<Vec<_>>>())
+                {
+                    anchored_vertex = Some(target.slot);
+                    anchored_vertex_path = path;
+                }
+            } else if conn_kind == 7 {
+                if let (Some(target), Some(path)) = (
+                    connect,
+                    paths
+                        .first
+                        .into_iter()
+                        .map(|e| e.map(|x| x.slot))
+                        .collect::<Option<Vec<_>>>(),
+                ) {
+                    anchored_face = Some(FaceAnchor {
+                        face: target.slot,
+                        path,
+                        params: conn_params,
+                    });
+                }
+            }
+        }
+    }
     // A variable-length middle, delimited by an 11-byte block
-    // `01 00 00 00 ?? 00 03 00 00 00 01` right before the text string.
+    // `01 00 00 00 ?? 00 <arrow<=8:u32> <display_leader<=1:u8>` right before
+    // the text string (#592: display_leader is 0 for leaderless/screen text).
     let mut p = r.pos;
     let idx = loop {
         let Some(idx) = find(r.data, STR_MARKER, p, r.pos + 512) else {
             return parse_err(format!("text delimiter not found {}", r.ctx()));
         };
-        let blk = py_slice(r.data, idx as i64 - 11, idx);
-        let arrow = u32_at(blk, 6)?;
-        if blk.starts_with(b"\x01\x00\x00\x00") && arrow <= 8 {
-            let b10 = *blk
-                .get(10)
-                .ok_or_else(|| LegacyError::Struct("index out of range".into()))?;
-            if b10 == 1 {
-                break idx;
+        if idx >= 11 {
+            let blk = py_slice(r.data, idx as i64 - 11, idx);
+            let arrow = u32_at(blk, 6)?;
+            if blk.starts_with(b"\x01\x00\x00\x00") && arrow <= 8 {
+                let b10 = *blk
+                    .get(10)
+                    .ok_or_else(|| LegacyError::Struct("index out of range".into()))?;
+                if b10 <= 1 {
+                    break idx;
+                }
             }
         }
         p = idx + 3;
     };
-    // The middle carries the free-connection block dimensions use:
-    // [u32 type=1][u32 4][point3d]; only type 1 stores the anchor.
     let mut point = None;
     let mut label = None;
-    let mid = py_slice(r.data, r.pos as i64, idx);
-    if let Some(off) = find(mid, b"\x01\x00\x00\x00\x04\x00\x00\x00", 0, mid.len()) {
-        if off + 32 <= mid.len() {
-            point = Some(vec3_at(mid, off + 8)?);
-            // [12B zeros][point3d LABEL]…; an all-zero label = screen text.
-            let lo = off + 32 + 12;
-            if lo + 24 <= mid.len() {
-                let lp = vec3_at(mid, lo)?;
-                if lp.iter().any(|c| c.abs() > 1e-12) {
-                    label = Some(lp);
+    let mut vertex = anchored_vertex;
+    if idx >= r.pos + 63 {
+        let lp = vec3_at(r.data, idx - 63)?;
+        if lp.iter().any(|c| c.abs() > 1e-12) {
+            label = Some(lp);
+        }
+        if !anchored {
+            let mut cq = r.pos;
+            while cq + 32 <= idx - 63 {
+                let ctype = u32_at(r.data, cq)?;
+                if ctype > 2 || u32_at(r.data, cq + 4)? != 4 {
+                    cq += 1;
+                    continue;
                 }
+                if ctype == 0 || ctype == 1 {
+                    point = Some(vec3_at(r.data, cq + 8)?);
+                } else if cq + 34 <= idx - 63 {
+                    let uref = u16_at(r.data, cq + 32)?;
+                    if uref > 0 && uref < 0x7FFF {
+                        vertex = Some(i64::from(uref));
+                    } else if uref == 0x7FFF && cq + 38 <= idx - 63 {
+                        let large = u32_at(r.data, cq + 34)?;
+                        if large & 0x8000_0000 == 0 {
+                            vertex = Some(i64::from(large));
+                        }
+                    }
+                }
+                break;
             }
         }
     }
@@ -1536,6 +2080,9 @@ fn read_text<'d>(ar: &mut Archive<'d>, r: &mut Cursor<'d>) -> R<Obj> {
         text,
         p: point,
         lp: label,
+        vertex,
+        vertex_path: anchored_vertex_path,
+        face_anchor: anchored_face,
     })
 }
 
@@ -1565,6 +2112,10 @@ fn read_entity_list_inner<'d>(
     count: u32,
     owner: Owner,
 ) -> R<Vec<Ent>> {
+    if owner == Owner::Root {
+        ar.root_stopped_early = false;
+        ar.unread_root_entities = 0;
+    }
     let mut ents = Vec::new();
     let burned = |ar: &Archive| ar.burn_stack.last().is_some_and(|&c| c != 0);
     while ents.len() < count as usize {
@@ -1590,17 +2141,33 @@ fn read_entity_list_inner<'d>(
                 if owner == Owner::Root || (owner == Owner::Def && burned(ar)) =>
             {
                 r.pos = p;
+                if owner == Owner::Root {
+                    ar.root_stopped_early = true;
+                }
                 break;
             }
             Err(e) => return Err(e),
         }
+    }
+    if owner == Owner::Root && ar.root_stopped_early {
+        let phantoms = ar.burn_stack.last().copied().unwrap_or(0).max(0) as usize;
+        let missing = (count as usize).saturating_sub(ents.len());
+        ar.unread_root_entities = missing.saturating_sub(phantoms);
     }
     Ok(ents)
 }
 
 fn read_definition<'d>(ar: &mut Archive<'d>, r: &mut Cursor<'d>) -> R<Obj> {
     preamble(ar, r)?;
-    r.raw(if ar.ver >= 17 { 22 } else { 20 });
+    r.raw(if ar.ver >= 17 {
+        22
+    } else if ar.ver >= 5 {
+        20
+    } else if ar.ver >= FIRST_V4 {
+        19
+    } else {
+        13
+    });
     let nlayers = r.u32()?;
     if nlayers > 10000 {
         return parse_err(format!("implausible def layer count {}", r.ctx()));
@@ -1614,6 +2181,9 @@ fn read_definition<'d>(ar: &mut Archive<'d>, r: &mut Cursor<'d>) -> R<Obj> {
         }
         ar.read_object(r, Some("CLayer"))?;
         got += 1;
+    }
+    if ar.ver == 19 && nlayers > 0 && r.peek_u16()? == 0 {
+        r.pos += 2;
     }
     let decl = r.u16()?;
     if decl == 0x7FFF {
@@ -1657,17 +2227,7 @@ fn read_definition<'d>(ar: &mut Archive<'d>, r: &mut Cursor<'d>) -> R<Obj> {
         ar.read_object(r, Some("CRelationship"))?;
     }
     r.u16()?;
-    // The GUID is followed by the name string; SketchUp 2020 can put two
-    // extra bytes ahead of it, so anchor on the string marker.
-    if r.peek(19).get(16..19) != Some(&STR_MARKER[..]) {
-        for skip in 1..5 {
-            let at = r.pos + skip;
-            if py_slice(r.data, (at + 16) as i64, at + 19) == STR_MARKER {
-                r.pos = at;
-                break;
-            }
-        }
-    }
+    r.pos = reanchor_on_string_marker(r.data, r.pos);
     let guid = hex_upper(r.raw(16));
     let name = r.utf16()?;
     r.utf16()?;
@@ -1693,12 +2253,20 @@ fn read_definition<'d>(ar: &mut Archive<'d>, r: &mut Cursor<'d>) -> R<Obj> {
     };
     let gap = r.raw(tpos - r.pos);
     // Behaviour flags 9 bytes before the thumbnail: bit 0 faces camera,
-    // bit 1 shadows face sun.
+    // bit 1 shadows face sun. The last u32 before the thumbnail is 1 for a
+    // group definition and 0 for a component (#446).
     let behavior = if gap.len() >= 9 {
         gap[gap.len() - 9]
     } else {
         0
     };
+    let is_group = gap.len() >= 4
+        && u32::from_le_bytes([
+            gap[gap.len() - 4],
+            gap[gap.len() - 3],
+            gap[gap.len() - 2],
+            gap[gap.len() - 1],
+        ]) == 1;
     ar.read_object(r, Some("CThumbnail"))?;
     Ok(Obj::Definition {
         name,
@@ -1706,14 +2274,19 @@ fn read_definition<'d>(ar: &mut Archive<'d>, r: &mut Cursor<'d>) -> R<Obj> {
         ents,
         faces_camera: behavior & 1 != 0,
         shadows_face_sun: behavior & 2 != 0,
+        is_group,
     })
 }
 
 /// `_read_instance` (`CComponentInstance` and `CGroup`). The trailing
 /// GUID exists from SketchUp 2014 (version 14) on, whatever the schema.
 fn read_instance<'d>(ar: &mut Archive<'d>, r: &mut Cursor<'d>) -> R<Obj> {
-    let attrs = preamble(ar, r)?;
-    let db = drawbase(ar, r)?;
+    let (attrs_slot, mut attrs) = preamble(ar, r)?;
+    let mut db = drawbase(ar, r)?;
+    if ar.ver < FIRST_V4 && matches!(attrs.as_deref(), Some(Obj::Material { .. })) {
+        db.mat = attrs_slot.unwrap_or(0) as u16;
+        attrs = None;
+    }
     let (ds, dn, _) = ar.read_object(r, Some("CComponentDefinition"))?;
     if dn.as_deref() != Some("CComponentDefinition") {
         return parse_err(format!(
@@ -1723,7 +2296,11 @@ fn read_instance<'d>(ar: &mut Archive<'d>, r: &mut Cursor<'d>) -> R<Obj> {
         ));
     }
     let xf = r.f64s()?;
-    let name = r.utf16()?;
+    let name = if ar.ver >= FIRST_NAMED_INSTANCE || r.peek(3) == STR_MARKER {
+        r.utf16()?
+    } else {
+        String::new()
+    };
     let guid = if ar.ver >= 14 {
         hex_upper(r.raw(16))
     } else {
@@ -1752,7 +2329,7 @@ fn skip_typed_ref<'d>(
     ar: &mut Archive<'d>,
     r: &mut Cursor<'d>,
     cls_name: &str,
-    reader: fn(&mut Cursor<'d>) -> R<Obj>,
+    reader: fn(&Archive<'d>, &mut Cursor<'d>) -> R<Obj>,
 ) -> R<()> {
     let tag = r.peek_u16()?;
     if tag == 0 {
@@ -1783,7 +2360,7 @@ fn skip_typed_ref<'d>(
             });
             ar.class_slot.insert(cls_name.to_string(), slot);
         }
-        reader(r)?;
+        reader(ar, r)?;
         return Ok(());
     }
     if tag & 0x8000 != 0 {
@@ -1807,7 +2384,7 @@ fn skip_typed_ref<'d>(
             return parse_err(format!("unexpected {cls_name} class-ref"));
         }
         r.u16()?;
-        reader(r)?;
+        reader(ar, r)?;
         return Ok(());
     }
     r.u16()?; // a plain back-ref
@@ -1849,7 +2426,7 @@ pub fn scan_pages<'d>(data: &'d [u8], ar: &mut Archive<'d>, from: usize) -> R<Ve
         let mut r = Cursor::new(data, flags_pos + 4);
         let hidden = (|| -> R<Vec<i64>> {
             skip_typed_ref(ar, &mut r, "CCamera", read_camera)?;
-            skip_typed_ref(ar, &mut r, "CDib", read_dib)?;
+            skip_typed_ref(ar, &mut r, "CDib", |_, r| read_dib(r))?;
             let mut hidden_ids = Vec::new();
             if flags & PAGE_HIDDEN_LAYERS_BIT != 0 {
                 loop {
@@ -1880,6 +2457,503 @@ pub fn scan_pages<'d>(data: &'d [u8], ar: &mut Archive<'d>, from: usize) -> R<Ve
         }
     }
     Ok(pages)
+}
+
+// ── full classic scene records (#632, #661, #754) ───────────────────────
+
+const PAGE_KNOWN_FLAGS: u32 = 0x1FF;
+const PAGE_AXES_LEN: usize = 108;
+const PAGE_TRAILER_LEN: usize = 22;
+const SHADOW_INFO_FIXED_LEN: usize = 62;
+
+fn rendering_options_len(ver: i64) -> Option<usize> {
+    match ver {
+        14..=17 => Some(206),
+        18 => Some(211),
+        19 => Some(212),
+        20 => Some(213),
+        _ => None,
+    }
+}
+
+fn style_value_size(t: u32) -> Option<usize> {
+    match t {
+        1 => Some(1),
+        3 => Some(2),
+        4..=6 => Some(4),
+        7 => Some(8),
+        _ => None,
+    }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum PageTag {
+    Null,
+    Decl,
+    ClassRef,
+    Obj,
+}
+
+fn read_page_tag(r: &mut Cursor) -> R<(PageTag, i64)> {
+    let v = r.u16()?;
+    if v == 0 {
+        return Ok((PageTag::Null, 0));
+    }
+    if v == 0xFFFF {
+        return Ok((PageTag::Decl, 0));
+    }
+    if v == 0x7FFF {
+        let w = r.u32()?;
+        return Ok(if w & 0x8000_0000 != 0 {
+            (PageTag::ClassRef, i64::from(w & 0x7FFF_FFFF))
+        } else {
+            (PageTag::Obj, i64::from(w))
+        });
+    }
+    Ok(if v & 0x8000 != 0 {
+        (PageTag::ClassRef, i64::from(v & 0x7FFF))
+    } else {
+        (PageTag::Obj, i64::from(v))
+    })
+}
+
+fn skip_page_pid(r: &mut Cursor) -> R<()> {
+    let mask = r.u8()?;
+    r.raw(mask.count_ones() as usize);
+    Ok(())
+}
+
+struct PageClasses {
+    schema: HashMap<String, i32>,
+    slot: HashMap<String, i64>,
+}
+
+impl Default for PageClasses {
+    fn default() -> Self {
+        let mut schema = HashMap::new();
+        schema.insert("CCamera".to_string(), 5);
+        schema.insert("CDib".to_string(), 3);
+        PageClasses {
+            schema,
+            slot: HashMap::new(),
+        }
+    }
+}
+
+impl PageClasses {
+    fn object(&mut self, r: &mut Cursor, kind: PageTag, s: i64, name: &str) -> R<i32> {
+        if kind == PageTag::Decl {
+            let sch = i32::from(r.u16()?);
+            let n = usize::from(r.u16()?);
+            let bytes = r.raw(n);
+            if bytes.len() != name.len() || bytes != name.as_bytes() {
+                return parse_err(format!("expected a {name} declaration"));
+            }
+            self.schema.insert(name.to_string(), sch);
+        } else {
+            match self.slot.get(name) {
+                None => {
+                    self.slot.insert(name.to_string(), s);
+                }
+                Some(&have) if have != s => {
+                    return parse_err(format!("{name} class-ref to another slot"));
+                }
+                Some(_) => {}
+            }
+        }
+        self.schema
+            .get(name)
+            .copied()
+            .ok_or_else(|| LegacyError::Parse(format!("{name} object of an unknown schema")))
+    }
+}
+
+fn read_page_camera(r: &mut Cursor, page: &mut RawPage) -> R<()> {
+    let eye: Point = r.f64s()?;
+    let target: Point = r.f64s()?;
+    let up: Point = r.f64s()?;
+    let _: [f64; 2] = r.f64s()?; // constants 1.0, 1000.0
+    let perspective = r.u8()?;
+    let fov = r.f64()?;
+    let ortho_height = r.f64()?;
+    r.raw(137 - 105);
+    r.u16()?;
+    r.utf16()?;
+    r.raw(33);
+    page.eye = Some(eye);
+    page.target = Some(target);
+    page.up = Some(up);
+    page.fov = fov;
+    page.parallel = perspective == 0;
+    page.ortho_height = ortho_height;
+    Ok(())
+}
+
+fn skip_page_style(r: &mut Cursor, schema: i32, has_pid: bool) -> R<()> {
+    if r.u16()? != 0 {
+        return parse_err("style with attributes");
+    }
+    if schema >= 2 && has_pid {
+        skip_page_pid(r)?;
+    }
+    r.raw(16);
+    r.utf16()?;
+    r.u32()?;
+    r.utf16()?;
+    r.utf16()?;
+    let n = r.u32()?;
+    for _ in 0..n {
+        r.u32()?;
+        let m = r.u32()?;
+        for _ in 0..m {
+            let size = style_value_size(r.u32()?)
+                .ok_or_else(|| LegacyError::Parse("unknown style value type".into()))?;
+            r.raw(size);
+        }
+    }
+    Ok(())
+}
+
+fn read_page_refs(r: &mut Cursor, n: u32) -> R<Vec<i64>> {
+    if (n as usize) > r.data.len().saturating_sub(r.pos) / 2 {
+        return parse_err("implausible ref count");
+    }
+    let mut refs = Vec::with_capacity(n as usize);
+    for _ in 0..n {
+        let (kind, v) = read_page_tag(r)?;
+        if kind != PageTag::Obj {
+            return parse_err("expected a back-ref");
+        }
+        refs.push(v);
+    }
+    Ok(refs)
+}
+
+#[derive(Clone, Copy)]
+struct PageLayout {
+    pid: bool,
+    compact: bool,
+}
+
+fn read_page_record(
+    ver: i64,
+    r: &mut Cursor,
+    classes: &mut PageClasses,
+    forced: Option<PageLayout>,
+) -> R<RawPage> {
+    let (kind, slot) = read_page_tag(r)?;
+    if kind != PageTag::Decl && kind != PageTag::ClassRef {
+        return parse_err("expected a CViewPage record");
+    }
+    let schema = classes.object(r, kind, slot, "CViewPage")?;
+    if r.u16()? != 0 {
+        return parse_err("scene with attributes");
+    }
+    let layout = forced.unwrap_or(PageLayout {
+        pid: schema >= 13 && ver >= 17,
+        compact: schema >= 15,
+    });
+    let has_pid = layout.pid;
+    if has_pid {
+        skip_page_pid(r)?;
+    }
+    let mut page = RawPage {
+        name: r.utf16()?,
+        ..Default::default()
+    };
+    r.utf16()?; // description
+    let flags = r.u32()?;
+    if flags & !PAGE_KNOWN_FLAGS != 0 {
+        return parse_err("scene capture flags");
+    }
+    if layout.compact {
+        if flags & 0x01 != 0 {
+            let (kind, slot) = read_page_tag(r)?;
+            if kind != PageTag::Decl && kind != PageTag::ClassRef {
+                return parse_err("expected a camera");
+            }
+            classes.object(r, kind, slot, "CCamera")?;
+            read_page_camera(r, &mut page)?;
+        }
+    } else {
+        let (kind, slot) = read_page_tag(r)?;
+        if kind == PageTag::Decl || kind == PageTag::ClassRef {
+            classes.object(r, kind, slot, "CCamera")?;
+            read_page_camera(r, &mut page)?;
+        }
+        let (kind, slot) = read_page_tag(r)?;
+        if kind == PageTag::Decl || kind == PageTag::ClassRef {
+            classes.object(r, kind, slot, "CDib")?;
+            read_dib(r)?;
+        }
+        if schema >= 13 {
+            r.u8()?;
+        }
+    }
+    if flags & 0x02 != 0 {
+        let base = rendering_options_len(ver)
+            .ok_or_else(|| LegacyError::Parse("rendering options of an unknown version".into()))?;
+        r.raw(
+            base + if layout.compact {
+                if has_pid {
+                    3
+                } else {
+                    2
+                }
+            } else {
+                0
+            },
+        );
+        let (kind, slot) = read_page_tag(r)?;
+        if kind == PageTag::Decl || kind == PageTag::ClassRef {
+            let style_schema = classes.object(r, kind, slot, "CSkpStyle")?;
+            skip_page_style(r, style_schema, has_pid)?;
+        }
+    }
+    if flags & 0x04 != 0 {
+        r.raw(if has_pid { 3 } else { 2 });
+        r.u32()?; // time
+        r.u8()?;
+        r.utf16()?; // city
+        r.utf16()?; // country
+        r.raw(SHADOW_INFO_FIXED_LEN);
+    }
+    if flags & 0x08 != 0 {
+        r.raw(PAGE_AXES_LEN + 1 + usize::from(has_pid));
+    }
+    if flags & 0x10 != 0 {
+        let n = r.u32()?;
+        read_page_refs(r, n)?;
+    }
+    if flags & 0x20 != 0 {
+        let n = r.u32()?;
+        page.hidden_layer_ids = read_page_refs(r, n)?;
+    }
+    if flags & 0x40 != 0 {
+        let n = r.u32()?;
+        read_page_refs(r, n)?;
+    }
+    if layout.compact {
+        r.raw(PAGE_TRAILER_LEN - 1);
+        return Ok(page);
+    }
+    r.raw(PAGE_TRAILER_LEN);
+    let png = r.u32()?;
+    if (png as usize) > r.data.len().saturating_sub(r.pos) {
+        return parse_err("implausible thumbnail length");
+    }
+    r.raw(png as usize);
+    Ok(page)
+}
+
+/// Full classic scene-list reader (`CViewPage`, schemas 12, 13, 15; #632,
+/// #661, #754). Returns `None` when a scene list is present in a layout this
+/// reader cannot fully decode (the caller then falls back to [`scan_pages`]).
+fn read_page_list(data: &[u8], ar: &Archive, from: usize) -> Option<Vec<RawPage>> {
+    const CLASS: &[u8] = b"CViewPage";
+    let mut start = None;
+    let mut i = from;
+    while i + 6 + CLASS.len() <= data.len() {
+        let hit = data[i] == 0xFF
+            && data[i + 1] == 0xFF
+            && matches!(data[i + 2], 0x0C | 0x0D | 0x0F)
+            && data[i + 3] == 0x00
+            && data[i + 4] == 0x09
+            && data[i + 5] == 0x00
+            && &data[i + 6..i + 6 + CLASS.len()] == CLASS;
+        if hit {
+            start = Some(i);
+            break;
+        }
+        i += 1;
+    }
+    let Some(start) = start else {
+        let tail = data.get(from.min(data.len())..).unwrap_or_default();
+        if contains(tail, CLASS) {
+            return None;
+        }
+        return Some(Vec::new());
+    };
+    if start < 4 {
+        return None;
+    }
+    let count = u32_at(data, start - 4).ok()?;
+    if !(1..=10_000).contains(&count) {
+        return None;
+    }
+    let layouts = [
+        None,
+        Some(PageLayout {
+            pid: true,
+            compact: true,
+        }),
+        Some(PageLayout {
+            pid: true,
+            compact: false,
+        }),
+        Some(PageLayout {
+            pid: false,
+            compact: true,
+        }),
+        Some(PageLayout {
+            pid: false,
+            compact: false,
+        }),
+    ];
+    'layouts: for layout in layouts {
+        let mut r = Cursor::new(data, start);
+        let mut classes = PageClasses::default();
+        let mut pages = Vec::with_capacity(count as usize);
+        for _ in 0..count {
+            let Ok(page) = read_page_record(ar.ver, &mut r, &mut classes, layout) else {
+                continue 'layouts;
+            };
+            pages.push(page);
+        }
+        let Ok((kind, _)) = read_page_tag(&mut r) else {
+            continue 'layouts;
+        };
+        if kind != PageTag::Obj && kind != PageTag::Null {
+            continue 'layouts;
+        }
+        for page in &mut pages {
+            let mut kept = Vec::new();
+            for &id in &page.hidden_layer_ids {
+                if matches!(
+                    ar.slots.get(&id),
+                    Some(Slot::Obj { name, .. }) if &**name == "CLayer"
+                ) {
+                    kept.push(id);
+                }
+            }
+            if layout.is_some() && kept.len() != page.hidden_layer_ids.len() {
+                continue 'layouts;
+            }
+            page.hidden_layer_ids = kept;
+        }
+        return Some(pages);
+    }
+    None
+}
+
+// ── classic model styles (`CSkpStyle` in file tail) ─────────────────────
+
+fn style_head_precedes(data: &[u8], at: usize) -> bool {
+    const CLASS: &[u8] = b"CSkpStyle";
+    let tag_ends_at = |q: usize| -> bool {
+        if q < 2 {
+            return false;
+        }
+        if data[q - 1] & 0x80 != 0 {
+            data[q - 1] != 0xFF || data[q - 2] != 0xFF
+        } else {
+            q >= CLASS.len() && &data[q - CLASS.len()..q] == CLASS
+        }
+    };
+    let null_attrs_end_at =
+        |q: usize| -> bool { q >= 2 && data[q - 1] == 0 && data[q - 2] == 0 && tag_ends_at(q - 2) };
+
+    if at < 16 {
+        return false;
+    }
+    let guid = at - 16;
+    if null_attrs_end_at(guid) {
+        return true;
+    }
+    for k in 0..=8usize {
+        if guid > k
+            && (data[guid - k - 1].count_ones() as usize) == k
+            && null_attrs_end_at(guid - k - 1)
+        {
+            return true;
+        }
+    }
+    false
+}
+
+fn read_style_string(r: &mut Cursor) -> Option<String> {
+    if r.peek(3) != STR_MARKER || r.pos + 4 > r.data.len() {
+        return None;
+    }
+    let mut chars = usize::from(r.data[r.pos + 3]);
+    if chars == 255 {
+        if r.pos + 6 > r.data.len() {
+            return None;
+        }
+        chars = usize::from(u16_at(r.data, r.pos + 4).ok()?);
+    }
+    if chars > 4096 {
+        return None;
+    }
+    r.utf16().ok()
+}
+
+fn read_model_style(data: &[u8], at: usize) -> Option<(Style, usize)> {
+    if !style_head_precedes(data, at) {
+        return None;
+    }
+    let mut r = Cursor::new(data, at);
+    read_style_string(&mut r)?;
+    r.u32().ok()?;
+    let name = read_style_string(&mut r)?;
+    read_style_string(&mut r)?; // description
+    let count = r.u32().ok()?;
+    if !(8..=512).contains(&count) {
+        return None;
+    }
+    let mut front_color = None;
+    let mut back_color = None;
+    let mut last_id = 0u32;
+    for _ in 0..count {
+        let id = r.u32().ok()?;
+        let values = r.u32().ok()?;
+        if !(1000..=0xFFFF).contains(&id) || id <= last_id || values > 4 {
+            return None;
+        }
+        last_id = id;
+        for j in 0..values {
+            let ty = r.u32().ok()?;
+            let size = style_value_size(ty)?;
+            let value_at = r.pos;
+            if value_at + size > data.len() {
+                return None;
+            }
+            r.raw(size);
+            if j == 0 && (id == 2002 || id == 2003) && (ty == 4 || ty == 5) {
+                let n = u32_at(data, value_at).ok()?;
+                let c = [n as u8, (n >> 8) as u8, (n >> 16) as u8];
+                if id == 2002 {
+                    front_color = Some(c);
+                } else {
+                    back_color = Some(c);
+                }
+            }
+        }
+    }
+    Some((
+        Style {
+            name,
+            front_color,
+            back_color,
+        },
+        r.pos,
+    ))
+}
+
+fn read_model_styles(data: &[u8], tail: usize) -> Vec<Style> {
+    let mut styles = Vec::new();
+    let mut i = tail.max(16);
+    while i + 3 <= data.len() {
+        if data[i] == 0xFF && data[i + 1] == 0xFE && data[i + 2] == 0xFF {
+            if let Some((style, end)) = read_model_style(data, i) {
+                styles.push(style);
+                i = end;
+                continue;
+            }
+        }
+        i += 1;
+    }
+    styles
 }
 
 // ── the walk ────────────────────────────────────────────────────────────
@@ -1948,7 +3022,13 @@ pub fn walk(data: &[u8]) -> R<Walked<'_>> {
             let Some(lm) = find_class_record(data, "CLayer") else {
                 return parse_err("no CMaterial or CLayer class record found");
             };
-            let back = if ver >= 17 { 9 } else { 8 };
+            let back = if ver >= 17 {
+                9
+            } else if ver < FIRST_V4 {
+                4
+            } else {
+                8
+            };
             let start = lm
                 .checked_sub(back)
                 .ok_or_else(|| LegacyError::Struct("offset out of range".into()))?;
@@ -1964,15 +3044,28 @@ pub fn walk(data: &[u8]) -> R<Walked<'_>> {
         probe_layer_anchor_bases(data, ver, start, mat_count)?
     };
 
-    let mut last = None;
+    let mut best: Option<(LegacyError, i64)> = None;
     for base in bases {
         match walk_model(data, ver, start, mat_count, base) {
             Ok(w) => return Ok(w),
-            Err(e) if e.is_retryable() => last = Some(e),
+            Err(e) if e.is_retryable() => {
+                let at = error_hex_offset(&e.to_string()).unwrap_or(-1);
+                if best.as_ref().is_none_or(|(_, best_at)| at > *best_at) {
+                    best = Some((e, at));
+                }
+            }
             Err(e) => return Err(e),
         }
     }
-    Err(last.unwrap_or_else(|| LegacyError::Parse("no viable slot base candidate".into())))
+    Err(best
+        .map(|(e, _)| e)
+        .unwrap_or_else(|| LegacyError::Parse("no viable slot base candidate".into())))
+}
+
+fn error_hex_offset(msg: &str) -> Option<i64> {
+    let rest = msg.split("@0x").nth(1)?;
+    let hex: String = rest.chars().take_while(|c| c.is_ascii_hexdigit()).collect();
+    i64::from_str_radix(&hex, 16).ok()
 }
 
 /// `_bootstrap_two_materials`: parse material 1 with a throwaway archive;
@@ -2007,15 +3100,21 @@ fn probe_layer_anchor_bases(data: &[u8], ver: i64, start: usize, mat_count: u32)
     if ver >= 17 {
         r.u8()?;
     }
-    let layer_count = r.u32()?;
-    if !(1..=100_000).contains(&layer_count) {
-        return parse_err("implausible layer count in base probe");
-    }
+    let layer_count = if ver < FIRST_V4 {
+        0
+    } else {
+        let c = r.u32()?;
+        if !(1..=100_000).contains(&c) {
+            return parse_err("implausible layer count in base probe");
+        }
+        c
+    };
     let mut layer_slots = Vec::new();
     for _ in 0..layer_count {
         let (s, _, _) = boot.read_object(&mut r, Some("CLayer"))?;
         layer_slots.push(s);
     }
+    boot.collect_trailing_layers(&mut r, Some(&mut layer_slots), None, true)?;
     let (s, n, _) = boot.read_object(&mut r, None)?;
     if n.as_deref() != Some("premodel") {
         // Under the throwaway base every absolute back-ref is premodel.
@@ -2027,8 +3126,10 @@ fn probe_layer_anchor_bases(data: &[u8], ver: i64, start: usize, mat_count: u32)
     let s = s.unwrap_or(0);
     let mut bases = Vec::new();
     for rel in layer_slots {
-        // Python subtracts None here and raises TypeError.
-        let rel = rel.ok_or_else(|| LegacyError::Fatal("a null layer in the base probe".into()))?;
+        // A null entry in the layer list (e.g. C API 2019/2020) has no slot.
+        let Some(rel) = rel else {
+            continue;
+        };
         let base = s - (rel - b0);
         if 0 < base && base < b0 {
             bases.push(base);
@@ -2056,10 +3157,15 @@ fn walk_model(data: &[u8], ver: i64, start: usize, mat_count: u32, base: i64) ->
     if ver >= 17 {
         r.u8()?;
     }
-    let layer_count = r.u32()?;
-    if layer_count > 100_000 {
-        return parse_err("implausible layer count");
-    }
+    let layer_count = if ver < FIRST_V4 {
+        1u32 << 30
+    } else {
+        let c = r.u32()?;
+        if c > 100_000 {
+            return parse_err("implausible layer count");
+        }
+        c
+    };
     // The count is REAL layers; SketchUp 2020 interleaves null separators,
     // and a back-ref (the definition-list anchor) ends the list early.
     let mut layers = Vec::new();
@@ -2078,22 +3184,7 @@ fn walk_model(data: &[u8], ver: i64, start: usize, mat_count: u32, base: i64) ->
         }
     }
     // Trailing separators, and layer records past the declared count.
-    let lay_cls = ar.class_slot.get("CLayer").copied();
-    loop {
-        let tag = r.peek_u16()?;
-        if tag == 0 {
-            r.pos += 2;
-            continue;
-        }
-        if lay_cls.is_some_and(|c| i64::from(tag) == (0x8000 | c)) {
-            let (s, _, v) = ar.read_object(&mut r, Some("CLayer"))?;
-            if let Some(v) = v {
-                layers.push((s, v));
-            }
-            continue;
-        }
-        break;
-    }
+    ar.collect_trailing_layers(&mut r, None, Some(&mut layers), false)?;
 
     // The definition list: a pointer to the ACTIVE layer, then the count.
     let (_, dn, _) = ar.read_object(&mut r, None)?;
@@ -2108,6 +3199,16 @@ fn walk_model(data: &[u8], ver: i64, start: usize, mat_count: u32, base: i64) ->
         let pos = r.pos - 4;
         if let Some(retry) = retry_count_after_v20_filler(&mut r, pos, 1_000_000, Some(&ar)) {
             def_count = retry;
+            if !definition_starts_at(&ar, r.pos) {
+                // Model with no definitions: the retry landed on the root
+                // entity count, so put it back.
+                def_count = 0;
+                r.pos -= 4;
+            }
+        } else if let Some(root_count_at) = v20_filler_before_empty_root(r.data, pos) {
+            // Empty 2020 model with no definitions and no root entities (#486).
+            def_count = 0;
+            r.pos = root_count_at;
         }
     }
     if def_count > 1_000_000 {
@@ -2217,12 +3318,11 @@ fn add_edge(
                 Obj::Vertex { xyz } => {
                     builder.vertices.insert(vs, *xyz);
                 }
-                _ => return Err(bad("a vertex reference that is not a vertex")),
+                _ => return parse_err(format!("edge {slot} vertex pointer {vs} is not a vertex")),
             },
-            Some(Slot::Class {
-                schema: Some(_), ..
-            }) => return Err(bad("a vertex reference to a class")),
-            _ => {}
+            Some(Slot::Class { .. }) | Some(Slot::Obj { value: None, .. }) | None => {
+                return parse_err(format!("edge {slot} vertex pointer {vs} unresolved"));
+            }
         }
     }
     builder.edges.insert(slot, (*v1, *v2));
@@ -2244,8 +3344,270 @@ fn add_edge(
     Ok(())
 }
 
+fn transform_point_xf(xf: &[f64], pt: Point) -> Point {
+    let s = match xf.get(12).copied() {
+        Some(s) if s.is_finite() && s != 0.0 && s != 1.0 => s,
+        _ => 1.0,
+    };
+    let [x, y, z] = pt;
+    [
+        (xf[0] * x + xf[1] * y + xf[2] * z + xf[9]) * s,
+        (xf[3] * x + xf[4] * y + xf[5] * z + xf[10]) * s,
+        (xf[6] * x + xf[7] * y + xf[8] * z + xf[11]) * s,
+    ]
+}
+
+fn face_anchor_local_point(
+    face: &Obj,
+    params: Point,
+    slots: &IndexMap<i64, Slot>,
+) -> Option<Point> {
+    let [c0, c1, c2] = params;
+    if !c0.is_finite() || !c1.is_finite() || !c2.is_finite() {
+        return None;
+    }
+    let Obj::Face { plane, loops, .. } = face else {
+        return None;
+    };
+    let Some(Obj::Loop { uses }) = loops.first().and_then(|l| l.as_deref()) else {
+        return None;
+    };
+    if uses.len() < 3 {
+        return None;
+    }
+    let (nx, ny, nz) = (plane[0], plane[1], plane[2]);
+    if !nx.is_finite() || !ny.is_finite() || !nz.is_finite() {
+        return None;
+    }
+    let n_len = (nx * nx + ny * ny + nz * nz).sqrt();
+    if !n_len.is_finite() || n_len < 1e-12 {
+        return None;
+    }
+    let (nhx, nhy, nhz) = (nx / n_len, ny / n_len, nz / n_len);
+    let mut pts = Vec::with_capacity(uses.len());
+    for u in uses {
+        let Some(Obj::EdgeUse { edge, sense }) = u.as_deref() else {
+            return None;
+        };
+        let Some(Slot::Obj {
+            value: Some(eval), ..
+        }) = edge.and_then(|es| slots.get(&es))
+        else {
+            return None;
+        };
+        let Obj::Edge { v1, v2, .. } = &**eval else {
+            return None;
+        };
+        let vs = if *sense != 0 { *v2 } else { *v1 };
+        let Some(Slot::Obj {
+            value: Some(vval), ..
+        }) = vs.and_then(|s| slots.get(&s))
+        else {
+            return None;
+        };
+        let Obj::Vertex { xyz } = &**vval else {
+            return None;
+        };
+        if !xyz.iter().all(|c| c.is_finite()) {
+            return None;
+        }
+        pts.push(*xyz);
+    }
+    if pts.len() < 3 {
+        return None;
+    }
+    let [p0x, p0y, p0z] = pts[0];
+    let mut uh = None;
+    for p in &pts[1..] {
+        let (dx, dy, dz) = (p[0] - p0x, p[1] - p0y, p[2] - p0z);
+        let u_len = (dx * dx + dy * dy + dz * dz).sqrt();
+        if u_len.is_finite() && u_len >= 1e-12 {
+            uh = Some([dx / u_len, dy / u_len, dz / u_len]);
+            break;
+        }
+    }
+    let [uhx, uhy, uhz] = uh?;
+    let vhx = nhy * uhz - nhz * uhy;
+    let vhy = nhz * uhx - nhx * uhz;
+    let vhz = nhx * uhy - nhy * uhx;
+    let (mut u_min, mut u_max) = (0.0_f64, 0.0_f64);
+    let (mut v_min, mut v_max) = (0.0_f64, 0.0_f64);
+    for p in &pts[1..] {
+        let (dx, dy, dz) = (p[0] - p0x, p[1] - p0y, p[2] - p0z);
+        let du = dx * uhx + dy * uhy + dz * uhz;
+        let dv = dx * vhx + dy * vhy + dz * vhz;
+        u_min = u_min.min(du);
+        u_max = u_max.max(du);
+        v_min = v_min.min(dv);
+        v_max = v_max.max(dv);
+    }
+    let su = c0 * (u_max - u_min);
+    let sv = c1 * (v_max - v_min);
+    let pt = [
+        p0x + su * uhx + sv * vhx + c2 * nhx,
+        p0y + su * uhy + sv * vhy + c2 * nhy,
+        p0z + su * uhz + sv * vhz + c2 * nhz,
+    ];
+    pt.iter().all(|c| c.is_finite()).then_some(pt)
+}
+
+fn resolve_face_anchor(anchor: &FaceAnchor, slots: &IndexMap<i64, Slot>) -> Option<Point> {
+    let Some(Slot::Obj {
+        value: Some(fval), ..
+    }) = slots.get(&anchor.face)
+    else {
+        return None;
+    };
+    let mut pt = face_anchor_local_point(fval, anchor.params, slots)?;
+    for &inst_slot in anchor.path.iter().rev() {
+        let Some(Slot::Obj {
+            value: Some(ival), ..
+        }) = slots.get(&inst_slot)
+        else {
+            return None;
+        };
+        let Obj::Instance { xf, .. } = &**ival else {
+            return None;
+        };
+        pt = transform_point_xf(xf, pt);
+        if !pt.iter().all(|c| c.is_finite()) {
+            return None;
+        }
+    }
+    Some(pt)
+}
+
+fn resolve_dimension_endpoint(conn: &DimConnection, ar: &Archive) -> Option<Point> {
+    let target_slot = if conn.target.walker {
+        Some(conn.target.slot)
+    } else {
+        ar.translate_ref(conn.target.slot)
+    };
+    let Some(Slot::Obj {
+        value: Some(target),
+        ..
+    }) = target_slot.and_then(|s| ar.slots.get(&s))
+    else {
+        return None;
+    };
+    let mut point = match conn.kind {
+        2 => match &**target {
+            Obj::Vertex { xyz } => *xyz,
+            _ => return None,
+        },
+        3 => match &**target {
+            Obj::Cpoint { pos, .. } => *pos,
+            _ => return None,
+        },
+        4 | 5 => {
+            let Obj::Edge { v1, v2, .. } = &**target else {
+                return None;
+            };
+            let vtx = |vs: Option<i64>| match vs.and_then(|s| ar.slots.get(&s)) {
+                Some(Slot::Obj { value: Some(v), .. }) => match &**v {
+                    Obj::Vertex { xyz } => Some(*xyz),
+                    _ => None,
+                },
+                _ => None,
+            };
+            let p1 = vtx(*v1)?;
+            let p2 = vtx(*v2)?;
+            let t = if conn.kind == 4 { 0.5 } else { conn.params[0] };
+            if !t.is_finite() {
+                return None;
+            }
+            [
+                p1[0] + t * (p2[0] - p1[0]),
+                p1[1] + t * (p2[1] - p1[1]),
+                p1[2] + t * (p2[2] - p1[2]),
+            ]
+        }
+        6 => {
+            let Obj::Cline {
+                point: orig,
+                direction,
+                ..
+            } = &**target
+            else {
+                return None;
+            };
+            let t = conn.params[0];
+            if !t.is_finite() {
+                return None;
+            }
+            [
+                orig[0] + t * direction[0],
+                orig[1] + t * direction[1],
+                orig[2] + t * direction[2],
+            ]
+        }
+        7 => face_anchor_local_point(target, conn.params, &ar.slots)?,
+        _ => return None,
+    };
+    if !point.iter().all(|c| c.is_finite()) {
+        return None;
+    }
+    for entry in conn.path.iter().rev() {
+        let slot = if entry.walker {
+            Some(entry.slot)
+        } else {
+            ar.translate_ref(entry.slot)
+        };
+        let Some(Slot::Obj {
+            value: Some(ival), ..
+        }) = slot.and_then(|s| ar.slots.get(&s))
+        else {
+            return None;
+        };
+        let Obj::Instance { xf, .. } = &**ival else {
+            return None;
+        };
+        point = transform_point_xf(xf, point);
+        if !point.iter().all(|c| c.is_finite()) {
+            return None;
+        }
+    }
+    Some(point)
+}
+
+fn attached_text_point(vertex: Option<i64>, path: &[PathEntry], ar: &Archive) -> Option<Point> {
+    let vslot = ar.translate_ref(vertex?)?;
+    let Some(Slot::Obj {
+        value: Some(vval), ..
+    }) = ar.slots.get(&vslot)
+    else {
+        return None;
+    };
+    let Obj::Vertex { xyz } = &**vval else {
+        return None;
+    };
+    let mut pt = *xyz;
+    for entry in path.iter().rev() {
+        let slot = if entry.walker {
+            Some(entry.slot)
+        } else {
+            ar.translate_ref(entry.slot)
+        };
+        let Some(Slot::Obj {
+            value: Some(ival), ..
+        }) = slot.and_then(|s| ar.slots.get(&s))
+        else {
+            return None;
+        };
+        let Obj::Instance { xf, .. } = &**ival else {
+            return None;
+        };
+        pt = transform_point_xf(xf, pt);
+        if !pt.iter().all(|c| c.is_finite()) {
+            return None;
+        }
+    }
+    Some(pt)
+}
+
 /// `_fill_builder`: one entity list into a geometry builder.
-fn fill_builder(builder: &mut GeometryBuilder, ents: &[Ent], slots: &IndexMap<i64, Slot>) -> R<()> {
+fn fill_builder(builder: &mut GeometryBuilder, ents: &[Ent], ar: &Archive) -> R<()> {
+    let slots = &ar.slots;
     for (s, _, v) in ents {
         let Some(v) = v else {
             continue;
@@ -2375,25 +3737,53 @@ fn fill_builder(builder: &mut GeometryBuilder, ents: &[Ent], slots: &IndexMap<i6
                 label: label.clone(),
                 hidden: db.hidden != 0,
             }),
-            Obj::Text { db, text, p, lp } => builder.texts.push(RawText {
-                text: text.clone(),
-                hidden: db.hidden != 0,
-                p: *p,
-                lp: *lp,
-            }),
+            Obj::Text {
+                db,
+                text,
+                p,
+                lp,
+                vertex,
+                vertex_path,
+                face_anchor,
+            } => {
+                let mut pt = *p;
+                if pt.is_none() {
+                    pt = attached_text_point(*vertex, vertex_path, ar);
+                }
+                if pt.is_none() {
+                    if let Some(anchor) = face_anchor {
+                        pt = resolve_face_anchor(anchor, slots);
+                    }
+                }
+                builder.texts.push(RawText {
+                    text: text.clone(),
+                    hidden: db.hidden != 0,
+                    p: pt,
+                    lp: *lp,
+                });
+            }
             Obj::Dimension {
                 db,
                 text,
                 connect,
+                conn1,
+                conn2,
                 offset,
                 a,
                 b,
             } => {
-                // FREE connections carry their points inline; anchored
-                // ones resolve to their vertices.
+                // FREE connections carry their points inline; anchored ones
+                // resolve across nested instances and target types (#840).
                 let mut pts = [*a, *b];
-                for (i, cs) in [connect.0, connect.1].into_iter().enumerate() {
+                for (i, (conn, cs)) in [(conn1, connect.0), (conn2, connect.1)]
+                    .into_iter()
+                    .enumerate()
+                {
                     if pts[i].is_some() {
+                        continue;
+                    }
+                    if let Some(c) = conn {
+                        pts[i] = resolve_dimension_endpoint(c, ar);
                         continue;
                     }
                     if let Some(Slot::Obj {
@@ -2527,7 +3917,8 @@ pub fn full_parse_legacy(data: &[u8]) -> Result<Parsed, SkpParseError> {
                         _ => None,
                     },
                     _ => None,
-                });
+                })
+                .or_else(|| t.tex_data.clone());
             let ext = if data.as_deref().unwrap_or_default().starts_with(b"\x89PNG") {
                 ".png"
             } else {
@@ -2604,12 +3995,13 @@ pub fn full_parse_legacy(data: &[u8]) -> Result<Parsed, SkpParseError> {
             ents,
             faces_camera,
             shadows_face_sun,
+            is_group,
         } = &**v
         else {
             continue;
         };
         let mut builder = GeometryBuilder::default();
-        fill_builder(&mut builder, ents, &ar.slots).map_err(|e| {
+        fill_builder(&mut builder, ents, &ar).map_err(|e| {
             SkpParseError::new(
                 format!("Failed while building component definitions: {e}"),
                 Stage::LegacyDefs,
@@ -2623,6 +4015,7 @@ pub fn full_parse_legacy(data: &[u8]) -> Result<Parsed, SkpParseError> {
                 guid: Some(guid.clone()),
                 name: Some(def_name.clone()),
                 is_image: image_def_ids.contains(&Some(s)),
+                is_group: *is_group,
                 always_faces_camera: *faces_camera,
                 shadows_face_sun: *shadows_face_sun,
                 builder,
@@ -2631,21 +4024,25 @@ pub fn full_parse_legacy(data: &[u8]) -> Result<Parsed, SkpParseError> {
     }
 
     let mut root_builder = GeometryBuilder::default();
-    fill_builder(&mut root_builder, &root, &ar.slots).map_err(|e| {
+    fill_builder(&mut root_builder, &root, &ar).map_err(|e| {
         SkpParseError::new(format!("legacy .skp parse failed: {e}"), Stage::LegacyWalk).caused_by(e)
     })?;
 
-    parsed.pages = match scan_pages(data, &mut ar, end) {
-        Ok(pages) => pages,
-        Err(LegacyError::Parse(_) | LegacyError::Struct(_)) => Vec::new(),
-        Err(e) => {
-            return Err(SkpParseError::new(
-                format!("legacy .skp parse failed: {e}"),
-                Stage::LegacyWalk,
-            )
-            .caused_by(e))
-        }
+    parsed.pages = match read_page_list(data, &ar, end) {
+        Some(pages) => pages,
+        None => match scan_pages(data, &mut ar, end) {
+            Ok(pages) => pages,
+            Err(LegacyError::Parse(_) | LegacyError::Struct(_)) => Vec::new(),
+            Err(e) => {
+                return Err(SkpParseError::new(
+                    format!("legacy .skp parse failed: {e}"),
+                    Stage::LegacyWalk,
+                )
+                .caused_by(e))
+            }
+        },
     };
+    parsed.styles = read_model_styles(data, end);
     parsed.dimensions = root_builder
         .dimensions
         .iter()
@@ -2653,5 +4050,6 @@ pub fn full_parse_legacy(data: &[u8]) -> Result<Parsed, SkpParseError> {
         .cloned()
         .collect();
     parsed.root = Some(root_definition(root_builder));
+    parsed.unread_root_entities = ar.unread_root_entities;
     Ok(parsed)
 }

@@ -227,9 +227,9 @@ fn last_component(path: &str) -> String {
     path.rsplit('/').next().unwrap_or(path).to_string()
 }
 
-/// One `styles/*/style.xml`: its name and the front (`4000`) and back
-/// (`4001`) face colours, stored as signed-int32 ARGB. `None` when the
-/// document does not parse or holds no style (the entry is skipped).
+/// One `styles/*/style.xml`: its name and the front (`2002`) and back
+/// (`2003`) face colours, stored as signed-int32 ABGR (R in the low byte).
+/// `None` when the document does not parse or holds no style (the entry is skipped).
 pub(crate) fn parse_style(xml: &[u8]) -> Option<Style> {
     let text = xml_text(xml)?;
     let doc = parse(&text)?;
@@ -245,14 +245,14 @@ pub(crate) fn parse_style(xml: &[u8]) -> Option<Style> {
             continue;
         };
         let slot = match iid {
-            Some("4000") => &mut front,
-            Some("4001") => &mut back,
+            Some("2002") => &mut front,
+            Some("2003") => &mut back,
             _ => continue,
         };
         let Some(v) = py::parse_int_low32(text) else {
             continue;
         };
-        *slot = Some([(v >> 16) as u8, (v >> 8) as u8, v as u8]);
+        *slot = Some([v as u8, (v >> 8) as u8, (v >> 16) as u8]);
     }
     Some(Style {
         name: style_el.attribute("name").unwrap_or_default().to_string(),

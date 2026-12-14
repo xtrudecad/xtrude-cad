@@ -802,8 +802,8 @@ mod test_styles {
 <styleDocument xmlns="http://sketchup.google.com/schemas/sketchup/1.0/style"
                xmlns:sty="http://sketchup.google.com/schemas/sketchup/1.0/style">
   <sty:style xmlns:t="http://sketchup.google.com/schemas/1.0/types" name="Verde">
-    <sty:item id="4000"><t:variant type="4">-3552052</t:variant></sty:item>
-    <sty:item id="4001"><t:variant type="4">-3093050</t:variant></sty:item>
+    <sty:item id="2002"><t:variant type="4">-3552052</t:variant></sty:item>
+    <sty:item id="2003"><t:variant type="4">-3093050</t:variant></sty:item>
   </sty:style>
 </styleDocument>
 "#;
@@ -818,7 +818,7 @@ mod test_styles {
         assert_eq!(st.name, "Verde");
         let rgb = |v: i64| {
             let v = (v & 0xFFFF_FFFF) as u32;
-            [(v >> 16) as u8, (v >> 8) as u8, v as u8]
+            [v as u8, (v >> 8) as u8, (v >> 16) as u8]
         };
         assert_eq!(st.front_color, Some(rgb(-3552052)));
         assert_eq!(st.back_color, Some(rgb(-3093050)));
@@ -1480,17 +1480,9 @@ mod test_modern_real_file {
         );
         assert!(model.layers.iter().all(|l| !l.hidden));
 
-        assert_eq!(model.materials.len(), 15);
-        let mat0 = model
-            .materials
-            .iter()
-            .find(|m| m.name == "Layer_Layer0")
-            .unwrap();
-        assert_eq!(mat0.transparency, 1.0);
-        assert_eq!(mat0.id, None);
-        assert!(mat0.texture.is_none());
-        assert!(!mat0.colorized);
-        assert_eq!(mat0.colorize_type, 0);
+        // Only real materials appear here; the 14 Layer_* tag colour records
+        // stay on model.layers (#551).
+        assert_eq!(model.materials.len(), 1);
 
         // TLV id 26180 resolves to the default "*" material, and the join
         // points at the material in `materials`.
@@ -1543,7 +1535,7 @@ mod test_modern_real_file {
         assert_eq!(model.styles.len(), 2);
         assert_eq!(model.styles[0].name, "[Construction Documentation Style]");
         assert_eq!(model.styles[0].front_color, Some([255, 255, 255]));
-        assert_eq!(model.styles[0].back_color, Some([208, 209, 189]));
+        assert_eq!(model.styles[0].back_color, Some([164, 178, 187]));
     }
 
     /// The parse half; the `build_scene` half is left out.
@@ -1553,8 +1545,7 @@ mod test_modern_real_file {
         assert_eq!(model.version, "{25.0.575}");
         assert_eq!(model.layers.len(), 1);
         assert_eq!(model.layers[0].name, "Layer0");
-        assert_eq!(model.materials.len(), 1);
-        assert_eq!(model.materials[0].name, "Layer_Layer0");
+        assert!(model.materials.is_empty());
         assert!(model.definitions.is_empty());
     }
 
