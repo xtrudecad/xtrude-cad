@@ -18,7 +18,7 @@ use crate::api::API_VERSION;
 use crate::command::ScriptCommand;
 use crate::error::{ErrorKind, ExtError};
 use crate::params::{params_table, parse_specs, ParamSpec, ParamValue};
-use crate::runtime::Runtime;
+use crate::runtime::{read_in_folder, ReadInFolderError, Runtime};
 
 /// The folder extensions are loaded from: `extensions/` in the app's
 /// configuration folder.
@@ -88,8 +88,21 @@ impl Extension {
             .file_name()
             .map(|n| n.to_string_lossy().into_owned())
             .unwrap_or_default();
-        let source = std::fs::read_to_string(dir.join("init.lua"))
-            .map_err(|e| manifest_error(tr("Cannot read init.lua: {error}", &[("error", &e)])))?;
+        let source = match read_in_folder(dir, "init.lua") {
+            Ok(source) => source,
+            Err(ReadInFolderError::OutsideFolder) => {
+                return Err(manifest_error(tr(
+                    "init.lua is outside the extension folder",
+                    &[],
+                )))
+            }
+            Err(ReadInFolderError::Io(e)) => {
+                return Err(manifest_error(tr(
+                    "Cannot read init.lua: {error}",
+                    &[("error", &e)],
+                )))
+            }
+        };
         let runtime = Runtime::new()?;
         runtime.set_module_root(dir)?;
         let manifest: Value = runtime.run_chunk(&source, &format!("{folder}/init.lua"))?;

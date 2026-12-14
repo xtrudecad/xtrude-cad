@@ -13,7 +13,7 @@
 //! [`Limits`]: going over the memory limit or the
 //! time limit ends the run with an error, which `pcall` cannot swallow.
 
-use std::cell::Cell;
+use std::cell::{Cell, RefCell};
 use std::path::{Path, PathBuf};
 use std::rc::Rc;
 use std::time::{Duration, Instant};
@@ -47,13 +47,75 @@ impl Default for Limits {
     }
 }
 
-/// The time limit's state, shared with the instruction hook.
+/// One active `pcall` or `xpcall` frame.
+struct CallFrame {
+    /// Set once Lua enters the message handler (`LUA_ERRRUN`); an error
+    /// return without it came from `LUA_ERRMEM`, which skips the handler.
+    msgh_entered: bool,
+    /// The caller's message handler for `xpcall`; `None` for `pcall`.
+    handler: Option<Function>,
+}
+
+/// Pops the top [`CallFrame`] when a protected call finishes.
+struct FrameGuard<'a>(&'a Watch);
+
+impl Drop for FrameGuard<'_> {
+    fn drop(&mut self) {
+        self.0.frames.borrow_mut().pop();
+    }
+}
+
+/// The limits' per-run state, shared with the instruction hook and the
+/// `pcall`/`xpcall` wrappers.
 #[derive(Default)]
 struct Watch {
     /// When the current run must stop; `None` between runs.
     deadline: Cell<Option<Instant>>,
     /// The current run went over its time limit.
     timed_out: Cell<bool>,
+    /// The current run went over its memory limit.
+    out_of_memory: Cell<bool>,
+    /// Active `pcall`/`xpcall` frames, innermost last.
+    frames: RefCell<Vec<CallFrame>>,
+}
+
+impl Watch {
+    fn run_protected(
+        &self,
+        time: Duration,
+        raw_xpcall: &Function,
+        handler: Option<Function>,
+        call_args: Vec<Value>,
+    ) -> mlua::Result<MultiValue> {
+        self.frames.borrow_mut().push(CallFrame {
+            msgh_entered: false,
+            handler,
+        });
+        let _guard = FrameGuard(self);
+        let out = match raw_xpcall.call::<MultiValue>(MultiValue::from_iter(call_args)) {
+            Ok(out) => out,
+            Err(e) => {
+                if is_memory_error(&e) {
+                    self.out_of_memory.set(true);
+                }
+                return Err(e);
+            }
+        };
+        if self.timed_out.get() {
+            return Err(mlua::Error::RuntimeError(time_limit_message(time)));
+        }
+        let failed = matches!(out.front(), Some(Value::Boolean(false)));
+        let msgh_entered = self
+            .frames
+            .borrow()
+            .last()
+            .is_some_and(|frame| frame.msgh_entered);
+        if self.out_of_memory.get() || (failed && !msgh_entered) {
+            self.out_of_memory.set(true);
+            return Err(mlua::Error::MemoryError(String::new()));
+        }
+        Ok(out)
+    }
 }
 
 /// A sandboxed Lua state with its limits.
@@ -79,6 +141,7 @@ impl Runtime {
         };
         rt.sandbox_globals().map_err(setup_error)?;
         rt.install_time_limit().map_err(setup_error)?;
+        rt.install_protected_calls().map_err(setup_error)?;
         crate::api::install(&rt.lua).map_err(setup_error)?;
         rt.lua
             .set_memory_limit(limits.memory)
@@ -96,7 +159,8 @@ impl Runtime {
 
     /// Lets scripts `require` the Lua modules in `root`: `require "a.b"`
     /// loads `root/a/b.lua` once and returns what it returned. Module names
-    /// are dot-separated words, so a script cannot leave the folder.
+    /// are dot-separated words and symlinks may not leave `root`, so a
+    /// script cannot leave the folder.
     pub fn set_module_root(&self, root: impl Into<PathBuf>) -> Result<(), ExtError> {
         let root = root.into();
         let set = || -> mlua::Result<()> {
@@ -131,18 +195,23 @@ impl Runtime {
         })
     }
 
-    /// Runs `run` under the time limit and turns a Lua error into an
-    /// [`ExtError`].
+    /// Runs `run` under the time and memory limits and turns a Lua error
+    /// into an [`ExtError`].
     pub(crate) fn guarded<R>(
         &self,
         run: impl FnOnce(&Lua) -> mlua::Result<R>,
     ) -> Result<R, ExtError> {
         self.watch.timed_out.set(false);
+        self.watch.out_of_memory.set(false);
+        self.watch.frames.borrow_mut().clear();
         self.watch
             .deadline
             .set(Some(Instant::now() + self.limits.time));
         let out = run(&self.lua);
         self.watch.deadline.set(None);
+        if self.watch.out_of_memory.get() || matches!(&out, Err(e) if is_memory_error(e)) {
+            let _ = self.lua.gc_collect();
+        }
         out.map_err(|e| self.ext_error(&e))
     }
 
@@ -150,15 +219,10 @@ impl Runtime {
         let (message, traceback) = describe(e);
         let (kind, message) = if self.watch.timed_out.get() {
             (ErrorKind::TimeLimit, time_limit_message(self.limits.time))
+        } else if self.watch.out_of_memory.get() || is_memory_error(e) {
+            (ErrorKind::Memory, memory_limit_message(self.limits.memory))
         } else {
             match innermost(e) {
-                mlua::Error::MemoryError(_) => (
-                    ErrorKind::Memory,
-                    tr(
-                        "The script went over its memory limit ({mib} MiB).",
-                        &[("mib", &(self.limits.memory >> 20))],
-                    ),
-                ),
                 mlua::Error::SyntaxError { .. } => (ErrorKind::Syntax, message),
                 _ => (ErrorKind::Runtime, message),
             }
@@ -191,9 +255,7 @@ impl Runtime {
         Ok(())
     }
 
-    /// Aborts a run past its deadline. Once the deadline has passed, every
-    /// `pcall` and `xpcall` re-raises, so a script cannot catch the abort
-    /// and keep running.
+    /// Aborts a run past its deadline through a periodic instruction hook.
     fn install_time_limit(&self) -> mlua::Result<()> {
         let watch = Rc::clone(&self.watch);
         let time = self.limits.time;
@@ -206,20 +268,88 @@ impl Runtime {
                 }
                 _ => Ok(VmState::Continue),
             },
-        )?;
+        )
+    }
+
+    /// Makes `pcall` and `xpcall` re-raise when a run hits its time or
+    /// memory limit, so a script cannot catch the abort and keep running.
+    fn install_protected_calls(&self) -> mlua::Result<()> {
+        let time = self.limits.time;
         let g = self.lua.globals();
-        for name in ["pcall", "xpcall"] {
-            let raw: Function = g.get(name)?;
+        let raw_pcall: Function = g.get("pcall")?;
+        let raw_xpcall: Function = g.get("xpcall")?;
+        let handler_error = self.lua.create_string("error in error handling")?;
+
+        let watch_msgh = Rc::clone(&self.watch);
+        let dispatch_msgh = self.lua.create_function(move |_, err: Value| {
+            let handler = {
+                let mut frames = watch_msgh.frames.borrow_mut();
+                let Some(top) = frames.last_mut() else {
+                    return Ok(err);
+                };
+                top.msgh_entered = true;
+                top.handler.clone()
+            };
+            if matches!(&err, Value::Error(e) if is_memory_error(e)) {
+                watch_msgh.out_of_memory.set(true);
+            }
+            if watch_msgh.timed_out.get() || watch_msgh.out_of_memory.get() {
+                return Ok(Value::Nil);
+            }
+            match handler {
+                None => Ok(err),
+                Some(msgh) => match msgh.call::<Value>(err) {
+                    Ok(v) => Ok(v),
+                    Err(e) => {
+                        if is_memory_error(&e) {
+                            watch_msgh.out_of_memory.set(true);
+                            Ok(Value::Nil)
+                        } else if watch_msgh.timed_out.get() || watch_msgh.out_of_memory.get() {
+                            Ok(Value::Nil)
+                        } else {
+                            Ok(Value::String(handler_error.clone()))
+                        }
+                    }
+                },
+            }
+        })?;
+
+        let pcall = {
             let watch = Rc::clone(&self.watch);
-            let guarded = self.lua.create_function(move |_, args: MultiValue| {
-                let out = raw.call::<MultiValue>(args)?;
-                if watch.timed_out.get() {
-                    return Err(mlua::Error::RuntimeError(time_limit_message(time)));
+            let raw_xpcall = raw_xpcall.clone();
+            let dispatch_msgh = dispatch_msgh.clone();
+            self.lua.create_function(move |_, args: MultiValue| {
+                let mut iter = args.into_iter();
+                let Some(func) = iter.next() else {
+                    return raw_pcall.call(());
+                };
+                let mut call_args = Vec::with_capacity(iter.len() + 2);
+                call_args.push(func);
+                call_args.push(Value::Function(dispatch_msgh.clone()));
+                call_args.extend(iter);
+                watch.run_protected(time, &raw_xpcall, None, call_args)
+            })?
+        };
+        g.set("pcall", pcall)?;
+
+        let xpcall = {
+            let watch = Rc::clone(&self.watch);
+            self.lua.create_function(move |_, args: MultiValue| {
+                if args.len() < 2 {
+                    return raw_xpcall.call(args);
                 }
-                Ok(out)
-            })?;
-            g.set(name, guarded)?;
-        }
+                let mut call_args: Vec<Value> = args.into_iter().collect();
+                let Value::Function(handler) =
+                    std::mem::replace(&mut call_args[1], Value::Function(dispatch_msgh.clone()))
+                else {
+                    return Err(mlua::Error::RuntimeError(
+                        "bad argument #2 to 'xpcall' (function expected)".into(),
+                    ));
+                };
+                watch.run_protected(time, &raw_xpcall, Some(handler), call_args)
+            })?
+        };
+        g.set("xpcall", xpcall)?;
         Ok(())
     }
 }
@@ -249,12 +379,21 @@ fn require(lua: &Lua, root: &Path, loaded: &Table, name: &str) -> mlua::Result<V
         )));
     }
     let rel = format!("{}.lua", words.join("/"));
-    let source = std::fs::read_to_string(root.join(&rel)).map_err(|e| {
-        mlua::Error::RuntimeError(tr(
-            "module '{name}' not found: {error}",
-            &[("name", &name), ("error", &e)],
-        ))
-    })?;
+    let source = match read_in_folder(root, &rel) {
+        Ok(source) => source,
+        Err(ReadInFolderError::OutsideFolder) => {
+            return Err(mlua::Error::RuntimeError(tr(
+                "module '{name}' is outside the folder",
+                &[("name", &name)],
+            )))
+        }
+        Err(ReadInFolderError::Io(e)) => {
+            return Err(mlua::Error::RuntimeError(tr(
+                "module '{name}' not found: {error}",
+                &[("name", &name), ("error", &e)],
+            )))
+        }
+    };
     let chunk_name = match root.file_name() {
         Some(folder) => format!("@{}/{rel}", folder.to_string_lossy()),
         None => format!("@{rel}"),
@@ -277,6 +416,33 @@ fn require(lua: &Lua, root: &Path, loaded: &Table, name: &str) -> mlua::Result<V
     Ok(module)
 }
 
+/// Why reading a Lua file inside a folder failed.
+pub(crate) enum ReadInFolderError {
+    /// The folder or the file could not be reached or read.
+    Io(std::io::Error),
+    /// A symlink led out of the folder.
+    OutsideFolder,
+}
+
+/// Reads `root.join(rel)`, refusing a symlink whose target leaves `root`.
+/// A `root` that is itself a symlink is allowed, since both paths are
+/// canonicalized first.
+pub(crate) fn read_in_folder(root: &Path, rel: &str) -> Result<String, ReadInFolderError> {
+    let canon_root = std::fs::canonicalize(root).map_err(ReadInFolderError::Io)?;
+    let canon_file = std::fs::canonicalize(root.join(rel)).map_err(ReadInFolderError::Io)?;
+    if !canon_file.starts_with(&canon_root) || canon_file == canon_root {
+        return Err(ReadInFolderError::OutsideFolder);
+    }
+    std::fs::read_to_string(&canon_file).map_err(ReadInFolderError::Io)
+}
+
+fn memory_limit_message(memory: usize) -> String {
+    tr(
+        "The script went over its memory limit ({mib} MiB).",
+        &[("mib", &(memory >> 20))],
+    )
+}
+
 fn time_limit_message(time: Duration) -> String {
     tr(
         "The script ran longer than its time limit ({seconds} s).",
@@ -291,12 +457,16 @@ fn setup_error(e: mlua::Error) -> ExtError {
     )
 }
 
-/// The error a callback or a context wraps.
+fn is_memory_error(e: &mlua::Error) -> bool {
+    matches!(innermost(e), mlua::Error::MemoryError(_))
+}
+
+/// The error a callback, a context or a bad-argument report wraps.
 fn innermost(e: &mlua::Error) -> &mlua::Error {
     match e {
-        mlua::Error::CallbackError { cause, .. } | mlua::Error::WithContext { cause, .. } => {
-            innermost(cause)
-        }
+        mlua::Error::CallbackError { cause, .. }
+        | mlua::Error::WithContext { cause, .. }
+        | mlua::Error::BadArgument { cause, .. } => innermost(cause),
         _ => e,
     }
 }

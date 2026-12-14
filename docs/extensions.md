@@ -218,11 +218,13 @@ A script sees only the safe part of Lua: the base library without
 `dofile` and `loadfile`, plus `table`, `string`, `math` and `utf8`. There
 is no `io`, `os`, `package` or `debug`. `load` takes source text only,
 never bytecode. A script cannot reach the network, other files, or other
-extensions.
+extensions; symlinks inside an extension's folder may not point outside
+it.
 
 An extension's Lua state may use up to **256 MiB** of memory, and a run
 may take up to **10 seconds**. A run that goes over a limit is stopped
-with an error. `pcall` cannot catch the time limit.
+with an error. Neither `pcall` nor `xpcall` can catch the memory limit
+or the time limit.
 
 ## Errors
 

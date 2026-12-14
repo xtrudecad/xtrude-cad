@@ -181,3 +181,86 @@ fn an_unreadable_script_is_an_error() {
     assert_eq!(err.kind, ErrorKind::Syntax);
     assert!(err.message.contains("bad.lua:1:"), "{err:?}");
 }
+
+#[cfg(unix)]
+#[test]
+fn init_lua_symlink_outside_the_extension_folder_is_refused() {
+    use std::os::unix::fs::symlink;
+
+    let dir = TmpDir::new();
+    let outside_lua = dir.write(
+        "outside/valid.lua",
+        &manifest("linked_init", &[("c", "Cmd")]),
+    );
+    let outside_text = dir.write("outside/secret.txt", "PRIVATE_TOKEN = = ???");
+
+    let exts = dir.0.join("extensions");
+    std::fs::create_dir_all(exts.join("linked_init")).expect("ext dir");
+    std::fs::create_dir_all(exts.join("leaked_init")).expect("ext dir");
+    symlink(&outside_lua, exts.join("linked_init/init.lua")).expect("symlink");
+    symlink(&outside_text, exts.join("leaked_init/init.lua")).expect("symlink");
+
+    let results = discover(&exts);
+    assert_eq!(results.len(), 2);
+    for res in results {
+        let (_, err) = res.err().expect("must refuse symlinked init.lua");
+        assert_eq!(err.kind, ErrorKind::Manifest, "{err:?}");
+        assert!(
+            !err.report().contains("PRIVATE_TOKEN"),
+            "outside file content leaked: {}",
+            err.report()
+        );
+    }
+}
+
+#[cfg(unix)]
+#[test]
+fn a_symlinked_extension_folder_loads_with_its_modules() {
+    use std::os::unix::fs::symlink;
+
+    xtrude_model::settings::use_memory_store();
+    let dir = TmpDir::new();
+    dir.write("work/linked-src/lib/size.lua", "return 25");
+    dir.write(
+        "work/linked-src/init.lua",
+        "local s = require 'lib.size'\n\
+         return { id = 'linked', name = 'Linked', api = 1, commands = { \
+           { id = 'make', label = 'Make', run = function(doc) \
+             local width = require 'lib.size'\n\
+             doc:add_face({ xtrude.vec(0, 0), xtrude.vec(width, 0), xtrude.vec(0, s) }) \
+           end }, \
+           { id = 'escape', label = 'Escape', run = function() require 'out' end } \
+         } }",
+    );
+    let outside = dir.write("outside/secret.lua", "return 'escaped'");
+    symlink(&outside, dir.0.join("work/linked-src/out.lua")).expect("symlink");
+
+    let exts = dir.0.join("extensions");
+    std::fs::create_dir_all(&exts).expect("extensions dir");
+    symlink(dir.0.join("work/linked-src"), exts.join("linked")).expect("folder symlink");
+
+    let mut found = discover(&exts);
+    assert_eq!(found.len(), 1);
+    let ext = found.remove(0).expect("symlinked extension folder loads");
+    assert_eq!(ext.id, "linked");
+
+    let mut scene = Scene::new();
+    let mut history = History::new();
+    history.error_log = Some(dir.0.join("errors.log"));
+    let mut cmd = ext
+        .script_command("make", &[])
+        .expect("command exists")
+        .expect("no params");
+    assert!(history.execute(&mut scene, &mut cmd));
+    let (lo, hi) = scene.compute_bounds().expect("a face");
+    assert!(((hi - lo).x - 0.025).abs() < 1e-9, "{lo} {hi}");
+
+    let mut escape = ext
+        .script_command("escape", &[])
+        .expect("command exists")
+        .expect("no params");
+    assert!(
+        !history.execute(&mut scene, &mut escape),
+        "a symlink inside a symlinked extension folder still cannot leave it"
+    );
+}
