@@ -85,3 +85,41 @@ fn a_module_requiring_itself_is_an_error() {
         .expect_err("a require cycle must fail");
     assert!(err.message.contains("requires itself"), "{}", err.message);
 }
+
+#[cfg(unix)]
+#[test]
+fn require_refuses_a_symlink_outside_the_folder() {
+    use std::os::unix::fs::symlink;
+
+    let dir = TmpDir::new();
+    dir.write("ext/real.lua", "return 7");
+    let outside_lua = dir.write("outside.lua", "return 'leaked'");
+    let outside_text = dir.write("secret.txt", "SECRET_MARKER = = ???");
+    let sibling_lua = dir.write("ext-other/sib.lua", "return 'sibling'");
+
+    std::fs::create_dir_all(dir.0.join("ext/sub")).expect("subdir");
+    symlink(&outside_lua, dir.0.join("ext/escape.lua")).expect("symlink");
+    symlink(&outside_text, dir.0.join("ext/sub/secret.lua")).expect("symlink");
+    symlink(&sibling_lua, dir.0.join("ext/sib.lua")).expect("symlink");
+    symlink(dir.0.join("ext/real.lua"), dir.0.join("ext/alias.lua")).expect("symlink");
+
+    let rt = Runtime::new().expect("Lua runtime");
+    rt.set_module_root(dir.0.join("ext")).expect("module root");
+
+    for name in ["escape", "sub.secret", "sib"] {
+        let err = rt
+            .run_chunk::<mlua::Value>(&format!("return require {name:?}"), "init.lua")
+            .expect_err("a symlink leaving the folder must be refused");
+        assert_eq!(err.kind, ErrorKind::Runtime, "{err:?}");
+        assert!(
+            !err.report().contains("SECRET_MARKER"),
+            "outside file content leaked: {}",
+            err.report()
+        );
+    }
+
+    let ok: i64 = rt
+        .run_chunk("return require 'alias'", "init.lua")
+        .expect("a symlink staying inside the folder works");
+    assert_eq!(ok, 7);
+}
