@@ -220,3 +220,161 @@ fn test_one_geometry_block_may_be_used_twice_with_one_layout() {
         r => panic!("{r:?}"),
     }
 }
+
+#[test]
+fn test_igz_format_below_one_is_refused_while_absent_format_reads_as_v1() {
+    let tmp = TmpDir::new();
+    let mut base = Scene::new();
+    quad(base.mesh_mut(), 0., 1., 0., 1., 0.);
+
+    // An old .igz without `igz_format` still opens as format 1 (plain and ZIP).
+    let mut legacy = igz_json(&base);
+    legacy.as_object_mut().unwrap().remove("igz_format");
+    let plain_legacy = tmp.join("legacy_plain.igz");
+    std::fs::write(&plain_legacy, legacy.to_string()).unwrap();
+    let mut s = Scene::new();
+    igz::load_into(&mut s, &plain_legacy, None).expect("plain without igz_format opens");
+    assert_eq!(s.mesh().faces.len(), 1);
+
+    let zip_legacy = tmp.join("legacy_zip.igz");
+    std::fs::write(
+        &zip_legacy,
+        zip_with(&[("document.json", legacy.to_string().as_bytes())]),
+    )
+    .unwrap();
+    let mut s = Scene::new();
+    igz::load_into(&mut s, &zip_legacy, None).expect("zip without igz_format opens");
+    assert_eq!(s.mesh().faces.len(), 1);
+
+    for (label, bad) in [
+        ("zero", serde_json::json!(0)),
+        ("minus_one", serde_json::json!(-1)),
+        ("string", serde_json::json!("0")),
+        ("float", serde_json::json!(1.5)),
+        ("null", serde_json::Value::Null),
+    ] {
+        let doc = serde_json::json!({"igz_format": bad, "scene": {}});
+        let plain = tmp.join(&format!("plain_{label}.igz"));
+        std::fs::write(&plain, doc.to_string()).unwrap();
+        assert!(
+            matches!(load(&plain), Err(IgzError::Corrupt(ref f, _)) if f == &format!("plain_{label}.igz")),
+            "plain {label}"
+        );
+
+        let zipped = tmp.join(&format!("zip_{label}.igz"));
+        std::fs::write(
+            &zipped,
+            zip_with(&[("document.json", doc.to_string().as_bytes())]),
+        )
+        .unwrap();
+        assert!(
+            matches!(load(&zipped), Err(IgzError::Corrupt(ref f, _)) if f == &format!("zip_{label}.igz")),
+            "zip {label}"
+        );
+    }
+}
+
+#[test]
+fn test_igz_document_json_over_the_byte_ceiling_is_refused() {
+    assert_eq!(igz::MAX_DOCUMENT_BYTES, 4 * 1024 * 1024 * 1024);
+    assert_eq!(igz::MAX_GEOM_BYTES, 4 * 1024 * 1024 * 1024);
+
+    let tmp = TmpDir::new();
+    let mut base = Scene::new();
+    quad(base.mesh_mut(), 0., 1., 0., 1., 0.);
+    let text = igz_json(&base).to_string();
+    let exact = text.len() as u64;
+
+    let plain = tmp.join("plain.igz");
+    std::fs::write(&plain, &text).unwrap();
+    let zipped = tmp.join("zipped.igz");
+    std::fs::write(&zipped, zip_with(&[("document.json", text.as_bytes())])).unwrap();
+
+    for path in [&plain, &zipped] {
+        let mut s = Scene::new();
+        igz::load_into_with_limits(
+            &mut s,
+            path,
+            igz::Limits {
+                document_bytes: exact,
+                ..igz::Limits::default()
+            },
+            None,
+        )
+        .expect("exact document limit opens");
+        assert_eq!(s.mesh().faces.len(), 1);
+
+        for cap in [exact - 1, 64] {
+            let mut s = Scene::new();
+            match igz::load_into_with_limits(
+                &mut s,
+                path,
+                igz::Limits {
+                    document_bytes: cap,
+                    ..igz::Limits::default()
+                },
+                None,
+            ) {
+                Err(IgzError::Corrupt(_, msg)) => {
+                    assert!(msg.contains("too large"), "{path:?} ({cap}): {msg}");
+                }
+                other => panic!("{path:?} ({cap}): {other:?}"),
+            }
+        }
+    }
+}
+
+#[test]
+fn test_igz_geometry_blocks_over_the_combined_ceiling_are_refused() {
+    let f3 = data("ingetrazo-0.5.8-format3.igz");
+    let raw = std::fs::read(&f3).unwrap();
+    let mut z = zip::ZipArchive::new(std::io::Cursor::new(raw)).unwrap();
+    let mut total_geom = 0u64;
+    let mut max_single_geom = 0u64;
+    let mut geom_count = 0usize;
+    for i in 0..z.len() {
+        let f = z.by_index(i).unwrap();
+        if f.name().unwrap().starts_with("geom/") {
+            geom_count += 1;
+            total_geom += f.size();
+            max_single_geom = max_single_geom.max(f.size());
+        }
+    }
+    assert!(geom_count >= 2 && total_geom > max_single_geom);
+
+    let mut s = Scene::new();
+    igz::load_into_with_limits(
+        &mut s,
+        &f3,
+        igz::Limits {
+            geom_bytes: total_geom,
+            ..igz::Limits::default()
+        },
+        None,
+    )
+    .expect("exact combined geometry limit opens");
+    assert_eq!(s.mesh().faces.len(), 3601);
+
+    // Every individual geom/* block fits inside `just_under_total`, so only
+    // the combined budget across all geom/* blocks triggers this refusal.
+    let just_under_total = total_geom - 1;
+    assert!(just_under_total >= max_single_geom);
+    for cap in [just_under_total, 64] {
+        let mut s = Scene::new();
+        match igz::load_into_with_limits(
+            &mut s,
+            &f3,
+            igz::Limits {
+                geom_bytes: cap,
+                ..igz::Limits::default()
+            },
+            None,
+        ) {
+            Err(IgzError::Corrupt(file, msg)) => {
+                assert_eq!(file, "ingetrazo-0.5.8-format3.igz");
+                assert!(msg.contains("too large"), "{cap}: {msg}");
+            }
+            other => panic!("{cap}: {other:?}"),
+        }
+    }
+}

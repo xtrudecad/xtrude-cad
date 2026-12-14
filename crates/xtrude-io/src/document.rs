@@ -13,8 +13,9 @@
 //! ```
 //!
 //! The `scene` object is the schema in [`crate::schema`]. A reader
-//! refuses a document whose `xtrude_format` is newer than [`FORMAT`]; it
-//! also reads the JSON uncompressed (a document unpacked by hand).
+//! refuses a document whose `xtrude_format` is below 1 or newer than
+//! [`FORMAT`]; it also reads the JSON uncompressed (a document unpacked
+//! by hand).
 //!
 //! Format 2 added the print materials (the document's and the groups'
 //! own): a format-1 reader would drop them on save, so it refuses the
@@ -41,6 +42,10 @@ pub const EXTENSION: &str = "xtrude";
 pub const MIME: &str = "application/x-xtrudecad";
 /// The format this build writes, and the newest it reads.
 pub const FORMAT: i64 = 2;
+/// Maximum uncompressed JSON size of a `.xtrude` document (4 GiB): deflate
+/// can expand a hostile stream ~1032×, so inflation stops here while leaving
+/// ample room for real models.
+pub const MAX_DOCUMENT_BYTES: u64 = 4 * 1024 * 1024 * 1024;
 const GZIP_MAGIC: &[u8] = b"\x1f\x8b";
 
 #[derive(Debug, thiserror::Error)]
@@ -137,6 +142,18 @@ pub fn load_bytes(
     scene: &mut Scene,
     raw: &[u8],
     name: &str,
+    progress: Option<Progress<'_>>,
+) -> Result<(), DocError> {
+    load_bytes_with_limit(scene, raw, name, MAX_DOCUMENT_BYTES, progress)
+}
+
+/// [`load_bytes`] with an explicit ceiling `max_bytes` on the uncompressed
+/// JSON payload.
+pub fn load_bytes_with_limit(
+    scene: &mut Scene,
+    raw: &[u8],
+    name: &str,
+    max_bytes: u64,
     mut progress: Option<Progress<'_>>,
 ) -> Result<(), DocError> {
     let mut tick = |f: f64, t: &str| {
@@ -146,19 +163,39 @@ pub fn load_bytes(
     };
     tick(0.05, "Reading the document…");
     let corrupt = |e: &dyn std::fmt::Display| DocError::Corrupt(name.to_string(), e.to_string());
-    let text = if raw.starts_with(GZIP_MAGIC) {
+    let too_large = || {
+        corrupt(&format!(
+            "document is too large (exceeds {max_bytes} bytes)"
+        ))
+    };
+    let inflated;
+    let text: &[u8] = if raw.starts_with(GZIP_MAGIC) {
         let mut s = Vec::new();
         GzDecoder::new(raw)
+            .take(max_bytes.saturating_add(1))
             .read_to_end(&mut s)
             .map_err(|e| corrupt(&e))?;
-        s
+        if s.len() as u64 > max_bytes {
+            return Err(too_large());
+        }
+        inflated = s;
+        &inflated
     } else {
-        raw.to_vec()
+        if raw.len() as u64 > max_bytes {
+            return Err(too_large());
+        }
+        raw
     };
-    let data: Value = serde_json::from_slice(&text).map_err(|e| corrupt(&e))?;
-    let Some(fmt) = data.get("xtrude_format").and_then(Value::as_i64) else {
+    let data: Value = serde_json::from_slice(text).map_err(|e| corrupt(&e))?;
+    let Some(raw_fmt) = data.get("xtrude_format") else {
         return Err(DocError::NotADocument(name.to_string()));
     };
+    let Some(fmt) = raw_fmt.as_i64() else {
+        return Err(corrupt(&"invalid xtrude_format"));
+    };
+    if fmt < 1 {
+        return Err(corrupt(&format!("invalid document format v{fmt}")));
+    }
     if fmt > FORMAT {
         return Err(DocError::TooNew(fmt));
     }

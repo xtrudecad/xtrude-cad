@@ -755,16 +755,20 @@ fn read_thumbnail(path: &Path) -> Option<Vec<u8>> {
     let data = std::fs::read(path).ok()?;
     let start = data.windows(4).position(|w| w == b"PK\x03\x04")?;
     let mut zip = zip::ZipArchive::new(std::io::Cursor::new(&data[start..])).ok()?;
-    let mut entry = zip.by_name("meta/model_thumbnail.png").ok()?;
+    let entry = zip.by_name("meta/model_thumbnail.png").ok()?;
+    let declared = entry.size();
     openskp::container::validate_zip_entry_size(
         "meta/model_thumbnail.png",
-        entry.size(),
+        declared,
         entry.compressed_size(),
     )
     .ok()?;
     let mut out = Vec::new();
-    entry.read_to_end(&mut out).ok()?;
-    Some(out)
+    entry
+        .take(declared.saturating_add(1))
+        .read_to_end(&mut out)
+        .ok()?;
+    (out.len() as u64 <= declared).then_some(out)
 }
 
 /// A SketchUp GROUP, not a component: either the definition carries `is_group`

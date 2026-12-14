@@ -104,6 +104,11 @@ with NaN) is in `py`.
   slicing of `_TlvNode` (openskp#244) is not needed.
 - **ZIP offset.** Python searches the first 512 bytes for `PK\x03\x04`,
   then the first 4096. One search of 4096 bytes gives the same first match.
+- **ZIP entry decompression bound.** Python's `zipfile` stops inflating an
+  entry at its header's declared uncompressed size; `container::VffArchive::read`
+  likewise bounds inflation with `Read::take(declared + 1)` after
+  `validate_zip_entry_size` and rejects any stream that expands past
+  `declared` (`Stage::ZipExtract`), matching `zipfile`.
 - **Model shapes.** Python dicts become `IndexMap`s (insertion order is
   part of the result). `SkpModel.definitions` is keyed by
   `Option<i64>`: a VFF definition without an entity id lands under
