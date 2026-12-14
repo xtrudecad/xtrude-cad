@@ -94,6 +94,54 @@ fn test_binary_stl_with_trailing_bytes_is_detected() {
 }
 
 #[test]
+fn test_binary_stl_solid_header_with_trailing_bytes_is_detected() {
+    let tmp = TmpDir::new();
+    let path = tmp.join("solid_trailing_bytes.stl");
+    write_binary_stl(
+        &path,
+        &[[[0., 0., 0.], [1., 0., 0.], [0., 1., 0.]]],
+        b"solid binary file",
+    );
+    let mut bytes = std::fs::read(&path).unwrap();
+    bytes.extend_from_slice(&[0, 0]);
+    std::fs::write(&path, bytes).unwrap();
+    let mut s = Scene::new();
+    load(&mut s, &path, 1.0, SimplifyMode::None).unwrap();
+    assert_eq!(s.mesh().faces.len(), 1);
+    assert!(approx6(face_bounds(&s), [0., 1., 0., 1., 0., 0.]));
+}
+
+#[test]
+fn test_ascii_stl_with_utf8_bom_imports() {
+    let tmp = TmpDir::new();
+    let path = tmp.join("bom.stl");
+    std::fs::write(
+        &path,
+        "\u{feff}solid part\n facet normal 0 0 1\n  outer loop\n   vertex 0 0 0\n   vertex 1 0 0\n   vertex 0 1 0\n  endloop\n endfacet\nendsolid part\n",
+    )
+    .unwrap();
+    let mut s = Scene::new();
+    load(&mut s, &path, 1.0, SimplifyMode::None).unwrap();
+    assert_eq!(s.mesh().faces.len(), 1);
+    assert!(approx6(face_bounds(&s), [0., 1., 0., 1., 0., 0.]));
+}
+
+#[test]
+fn test_ascii_stl_with_leading_whitespace_imports() {
+    let tmp = TmpDir::new();
+    let path = tmp.join("leading_whitespace.stl");
+    std::fs::write(
+        &path,
+        "\n  \tsolid part\n facet normal 0 0 1\n  outer loop\n   vertex 0 0 0\n   vertex 1 0 0\n   vertex 0 1 0\n  endloop\n endfacet\nendsolid part\n",
+    )
+    .unwrap();
+    let mut s = Scene::new();
+    load(&mut s, &path, 1.0, SimplifyMode::None).unwrap();
+    assert_eq!(s.mesh().faces.len(), 1);
+    assert!(approx6(face_bounds(&s), [0., 1., 0., 1., 0., 0.]));
+}
+
+#[test]
 fn test_ascii_stl_is_whitespace_tolerant_and_scaled() {
     let tmp = TmpDir::new();
     let path = tmp.join("one_facet.stl");
