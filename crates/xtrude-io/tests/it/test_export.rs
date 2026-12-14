@@ -8,7 +8,7 @@ use std::path::Path;
 use xtrude_core::orient::{is_closed, orient_outward, signed_volume, DEFAULT_SEED};
 use xtrude_core::{DVec3, Mesh};
 use xtrude_io::stl::MAX_FUSE_LOOPS;
-use xtrude_io::{obj, stl};
+use xtrude_io::{document, obj, stl};
 use xtrude_model::commands::SetFaceColorCommand;
 use xtrude_model::group::{add_mesh, Group};
 use xtrude_model::history::{FnCommand, History};
@@ -204,6 +204,88 @@ fn test_obj_dedups_negative_and_positive_zero_vertices() {
     assert_eq!(faces.len(), 2);
     assert_eq!(faces[0].1[0], 1);
     assert_eq!(faces[1].1[0], 1);
+}
+
+#[test]
+fn test_golden_obj_and_mtl_reexport_byte_for_byte() {
+    let golden_dir = Path::new(env!("CARGO_MANIFEST_DIR")).join("../../tests/golden");
+    let text = std::fs::read_to_string(golden_dir.join("recipes.json")).unwrap();
+    let v: serde_json::Value = serde_json::from_str(&text).unwrap();
+    let tmp = TmpDir::new();
+    for r in v["recipes"].as_array().unwrap() {
+        let name = r["name"].as_str().unwrap();
+        let mut s = Scene::new();
+        document::load_into(&mut s, &golden_dir.join(format!("{name}.xtrude")), None).unwrap();
+        let out_obj = tmp.join(&format!("{name}.obj"));
+        obj::save_obj(&s, &out_obj).unwrap();
+        assert_eq!(
+            std::fs::read(&out_obj).unwrap(),
+            std::fs::read(golden_dir.join(format!("{name}.obj"))).unwrap(),
+            "{name}.obj bytes changed"
+        );
+        assert_eq!(
+            std::fs::read(out_obj.with_extension("mtl")).unwrap(),
+            std::fs::read(golden_dir.join(format!("{name}.mtl"))).unwrap(),
+            "{name}.mtl bytes changed"
+        );
+    }
+}
+
+#[test]
+fn test_obj_numeric_vertex_key_matches_exact_rounding_at_ties_and_zeros() {
+    use xtrude_core::stable_json::round_exact;
+
+    // 2^-7 = 0.0078125 is an exact binary tie at 6 decimals (even -> 0.007812);
+    // -5e-7 rounds to 0.000000 while (-5e-7_f64).next_down() rounds to -0.000001.
+    let mut s = Scene::new();
+    let tie = 2.0_f64.powi(-7);
+    s.mesh_mut().add_face(
+        &[
+            v3(tie, -tie, -5e-7),
+            v3(1.0, 3.0 * tie, (-5e-7_f64).next_down()),
+            v3(0.0, 1.0, -0.0),
+        ],
+        &[],
+    );
+    let mut m2 = Mesh::new();
+    m2.add_face(
+        &[
+            v3(tie - 1e-10, -tie + 1e-10, 5e-7),
+            v3(0.0, 1.0, 0.0),
+            v3(-1.0, 0.0, 0.0),
+        ],
+        &[],
+    );
+    s.doc
+        .groups
+        .push(Group::new(add_mesh(&mut s.doc.meshes, m2), None));
+
+    let tmp = TmpDir::new();
+    let path = tmp.join("ties.obj");
+    obj::save_obj(&s, &path).unwrap();
+    let text = std::fs::read_to_string(&path).unwrap();
+    assert!(!text.contains("-0.000000"), "{text}");
+
+    let v_lines: Vec<&str> = text.lines().filter(|l| l.starts_with("v ")).collect();
+    assert_eq!(
+        v_lines.len(),
+        4,
+        "tie and near-zero duplicates should merge:\n{text}"
+    );
+    let expected_first = format!(
+        "v {:.6} {:.6} {:.6}",
+        round_exact(tie, 6) + 0.0,
+        round_exact(-tie, 6) + 0.0,
+        round_exact(-5e-7, 6) + 0.0,
+    );
+    let expected_second = format!(
+        "v {:.6} {:.6} {:.6}",
+        round_exact(1.0, 6) + 0.0,
+        round_exact(3.0 * tie, 6) + 0.0,
+        round_exact((-5e-7_f64).next_down(), 6) + 0.0,
+    );
+    assert_eq!(v_lines[0], expected_first);
+    assert_eq!(v_lines[1], expected_second);
 }
 
 fn paint_top_red(s: &mut Scene, h: &mut History) {

@@ -9,9 +9,11 @@
 //! reference group.
 
 use std::collections::{HashMap, HashSet};
+use std::fs::File;
+use std::io::{BufRead, BufReader, BufWriter, Write};
 use std::path::Path;
 
-use indexmap::IndexMap;
+use indexmap::{IndexMap, IndexSet};
 use xtrude_core::attrs::{Back, FaceAttrs, Rgb};
 use xtrude_core::fuse::{
     drop_smoothing_groups, fuse_coplanar_loops, soften_by_smoothing_group, soften_smooth_edges,
@@ -55,18 +57,18 @@ pub type Progress<'a> = &'a mut dyn FnMut(f64, &str);
 /// Write the scene as `path` (.obj) plus a sibling `.mtl`; face colours
 /// become `Kd` materials.
 pub fn save_obj(scene: &Scene, path: &Path) -> Result<(), ObjError> {
+    let round6 = |v: f64| (v * 1e6).round_ties_even() as i64;
     let mut verts: Vec<DVec3> = Vec::new();
-    let mut vindex: HashMap<(u64, u64, u64), usize> = HashMap::new();
+    let mut vindex: HashMap<(i64, i64, i64), usize> = HashMap::new();
     let mut vidx = |p: DVec3| -> usize {
-        // -0.0 and 0.0 are the same coordinate.
-        let r = DVec3::new(
-            round_exact(p.x, 6) + 0.0,
-            round_exact(p.y, 6) + 0.0,
-            round_exact(p.z, 6) + 0.0,
-        );
-        let k = (r.x.to_bits(), r.y.to_bits(), r.z.to_bits());
-        *vindex.entry(k).or_insert_with(|| {
-            verts.push(r);
+        // An integer key in 1e-6 units has no -0.0, so -0.0 and 0.0 merge.
+        let (kx, ky, kz) = (round6(p.x), round6(p.y), round6(p.z));
+        *vindex.entry((kx, ky, kz)).or_insert_with(|| {
+            verts.push(DVec3::new(
+                if kx == 0 { 0.0 } else { p.x },
+                if ky == 0 { 0.0 } else { p.y },
+                if kz == 0 { 0.0 } else { p.z },
+            ));
             verts.len() // OBJ indices are 1-based
         })
     };
@@ -101,27 +103,30 @@ pub fn save_obj(scene: &Scene, path: &Path) -> Result<(), ObjError> {
         .collect();
     let names = export_names(&used);
     let mtl_path = path.with_extension("mtl");
-    let mut mtl = String::new();
-    for k in groups.keys() {
-        let [r, g, b] = used[k].color;
-        mtl += &format!("newmtl {}\nKd {r:.4} {g:.4} {b:.4}\n\n", names[k]);
+    {
+        let mut mtl = BufWriter::new(File::create(&mtl_path)?);
+        for k in groups.keys() {
+            let [r, g, b] = used[k].color;
+            writeln!(mtl, "newmtl {}\nKd {r:.4} {g:.4} {b:.4}\n", names[k])?;
+        }
+        mtl.flush()?;
     }
-    std::fs::write(&mtl_path, mtl)?;
     let mtl_name = mtl_path
         .file_name()
-        .map(|n| n.to_string_lossy().into_owned())
+        .map(|n| n.to_string_lossy())
         .unwrap_or_default();
-    let mut out = format!("# Xtrude CAD OBJ export\nmtllib {mtl_name}\n");
+    let mut out = BufWriter::with_capacity(64 * 1024, File::create(path)?);
+    writeln!(out, "# Xtrude CAD OBJ export\nmtllib {mtl_name}")?;
     for p in &verts {
-        out += &format!("v {:.6} {:.6} {:.6}\n", p.x, p.y, p.z);
+        writeln!(out, "v {:.6} {:.6} {:.6}", p.x, p.y, p.z)?;
     }
     for (k, tris) in &groups {
-        out += &format!("usemtl {}\n", names[k]);
+        writeln!(out, "usemtl {}", names[k])?;
         for t in tris {
-            out += &format!("f {} {} {}\n", t[0], t[1], t[2]);
+            writeln!(out, "f {} {} {}", t[0], t[1], t[2])?;
         }
     }
-    std::fs::write(path, out)?;
+    out.flush()?;
     Ok(())
 }
 
@@ -162,34 +167,78 @@ fn parse_mtl(path: &Path) -> Result<HashMap<String, Option<Rgb>>, ObjError> {
 /// The unit an OBJ was most likely written in, from its own size: over
 /// 20000 units across is millimetres, over 200 centimetres, else metres.
 pub fn suggest_unit(path: &Path) -> &'static str {
-    let Ok(bytes) = std::fs::read(path) else {
+    let Ok(file) = File::open(path) else {
         return "m";
     };
+    let mut reader = BufReader::with_capacity(64 * 1024, file);
+    let mut carry = Vec::with_capacity(128);
     let mut lo = [f64::INFINITY; 3];
     let mut hi = [f64::NEG_INFINITY; 3];
     let mut has_vert = false;
-    for line in bytes.split(|&b| b == b'\n') {
+    let mut scan_line = |line: &[u8]| -> bool {
+        if matches!(line.first(), Some(&b) if b.is_ascii() && b != b'v' && !(b as char).is_whitespace())
+        {
+            return true;
+        }
         let text = String::from_utf8_lossy(line);
         let mut words = text.split_whitespace();
         if words.next() != Some("v") {
-            continue;
+            return true;
         }
         let (Some(sx), Some(sy), Some(sz)) = (words.next(), words.next(), words.next()) else {
-            continue;
+            return true;
         };
         let (Ok(x), Ok(y), Ok(z)) = (sx.parse::<f64>(), sy.parse::<f64>(), sz.parse::<f64>())
         else {
-            return "m";
+            return false;
         };
         let coords = [x, y, z];
         if !coords.iter().all(|v| v.is_finite()) {
-            continue;
+            return true;
         }
         for (k, v) in coords.into_iter().enumerate() {
             lo[k] = lo[k].min(v);
             hi[k] = hi[k].max(v);
         }
         has_vert = true;
+        true
+    };
+    loop {
+        let chunk = match reader.fill_buf() {
+            Ok([]) => break,
+            Ok(c) => c,
+            Err(_) => return "m",
+        };
+        let len = chunk.len();
+        let mut rest = chunk;
+        if !carry.is_empty() {
+            if let Some(nl) = rest.iter().position(|&b| b == b'\n') {
+                carry.extend_from_slice(&rest[..nl]);
+                if !scan_line(&carry) {
+                    return "m";
+                }
+                carry.clear();
+                rest = &rest[nl + 1..];
+            } else {
+                carry.extend_from_slice(rest);
+                reader.consume(len);
+                continue;
+            }
+        }
+        if let Some(last_nl) = rest.iter().rposition(|&b| b == b'\n') {
+            for line in rest[..last_nl].split(|&b| b == b'\n') {
+                if !scan_line(line) {
+                    return "m";
+                }
+            }
+            carry.extend_from_slice(&rest[last_nl + 1..]);
+        } else {
+            carry.extend_from_slice(rest);
+        }
+        reader.consume(len);
+    }
+    if !carry.is_empty() && !scan_line(&carry) {
+        return "m";
     }
     let span = if has_vert {
         (0..3).map(|k| hi[k] - lo[k]).fold(f64::MIN, f64::max)
@@ -207,22 +256,24 @@ pub fn suggest_unit(path: &Path) -> &'static str {
 
 struct Pending {
     loop_: Vec<DVec3>,
-    mat: Option<Option<Rgb>>,
+    color: Option<Rgb>,
     smooth: i64,
-    piece: (String, String),
+    piece: usize,
 }
 
-fn face_attrs(mat: &Option<Option<Rgb>>, smooth: i64) -> Option<FaceAttrs> {
+fn non_default_color(color: Rgb) -> Option<Rgb> {
+    let r4 = |c: Rgb| c.map(|v| round_exact(v, 4));
+    (r4(color) != r4(DEFAULT_COLOR)).then_some(color)
+}
+
+fn face_attrs(color: Option<Rgb>, smooth: i64) -> Option<FaceAttrs> {
     let mut a = FaceAttrs::default();
     if smooth != 0 {
         a.smooth = Some(smooth.to_string());
     }
-    if let Some(Some(color)) = mat {
-        let r4 = |c: &Rgb| c.map(|v| round_exact(v, 4));
-        if r4(color) != r4(&DEFAULT_COLOR) {
-            a.paint.color = Some(*color);
-            a.back = Some(Back::Mirror);
-        }
+    if let Some(color) = color {
+        a.paint.color = Some(color);
+        a.back = Some(Back::Mirror);
     }
     if a.is_empty() {
         None
@@ -301,17 +352,18 @@ fn finish_mesh(mesh: &mut Mesh) {
 fn pieces_group(
     scene: &mut Scene,
     stem: &str,
-    pieces: &IndexMap<(String, String), Vec<&Pending>>,
+    piece_keys: &IndexSet<(String, String)>,
+    by_piece: &[Vec<&Pending>],
     tick: &mut dyn FnMut(f64, &str),
 ) -> Group {
     let mut kids = Vec::new();
-    let n = pieces.len().max(1);
-    for (k, (key, items)) in pieces.iter().enumerate() {
+    let n = piece_keys.len().max(1);
+    for (k, (key, items)) in piece_keys.iter().zip(by_piece).enumerate() {
         let k = k + 1;
         tick(0.5 + 0.45 * k as f64 / n as f64, "Building the model…");
         let raw: Vec<Loop> = items
             .iter()
-            .map(|p| (p.loop_.clone(), face_attrs(&p.mat, p.smooth)))
+            .map(|p| (p.loop_.clone(), face_attrs(p.color, p.smooth)))
             .collect();
         let mut mesh = Mesh::new();
         add_fused(&mut mesh, fuse_coplanar_loops(&raw, 0.99999, false));
@@ -347,119 +399,143 @@ pub fn load_obj(
         }
     };
     tick(0.05, "Reading file…");
-    let text = String::from_utf8_lossy(&std::fs::read(path)?).into_owned();
-    let mut verts: Vec<DVec3> = Vec::new();
-    let mut materials: HashMap<String, Option<Rgb>> = HashMap::new();
-    let mut current_mat: Option<Option<Rgb>> = None;
-    let mut current_smooth = 0i64;
-    let (mut current_o, mut current_g) = (String::new(), String::new());
     let mut pending: Vec<Pending> = Vec::new();
-    let num = |s: &str| -> Result<f64, ObjError> {
-        let v: f64 = s
-            .parse()
-            .map_err(|_| ObjError::Invalid(format!("could not convert string to float: {s:?}")))?;
-        if !v.is_finite() {
-            return Err(ObjError::Invalid(format!(
-                "non-finite vertex coordinate: {s:?}"
-            )));
-        }
-        Ok(v)
-    };
-    for line in text.lines() {
-        let parts: Vec<&str> = line.split_whitespace().collect();
-        if parts.is_empty() {
-            continue;
-        }
-        match parts[0] {
-            "v" => {
-                if parts.len() < 4 {
-                    return Err(ObjError::Invalid(format!(
-                        "vertex line too short: {line:?}"
-                    )));
-                }
-                let (mut x, mut y, mut z) = (
-                    num(parts[1])? * scale,
-                    num(parts[2])? * scale,
-                    num(parts[3])? * scale,
-                );
-                if let Some(m) = matrix {
-                    (x, y, z) = (
-                        m[0] * x + m[1] * y + m[2] * z,
-                        m[3] * x + m[4] * y + m[5] * z,
-                        m[6] * x + m[7] * y + m[8] * z,
-                    );
-                }
-                if ![x, y, z].iter().all(|v| v.is_finite()) {
-                    return Err(ObjError::Invalid(format!(
-                        "non-finite vertex coordinate: {line:?}"
-                    )));
-                }
-                verts.push(DVec3::new(x, y, z));
+    let mut piece_keys: IndexSet<(String, String)> = IndexSet::new();
+    {
+        let raw = std::fs::read(path)?;
+        let text = String::from_utf8_lossy(&raw);
+        let mut verts: Vec<DVec3> = Vec::new();
+        let mut materials: HashMap<String, Option<Rgb>> = HashMap::new();
+        let mut current_color: Option<Rgb> = None;
+        let mut current_smooth = 0i64;
+        let (mut current_o, mut current_g) = (String::new(), String::new());
+        let mut current_piece: Option<usize> = None;
+        let num = |s: &str| -> Result<f64, ObjError> {
+            let v: f64 = s.parse().map_err(|_| {
+                ObjError::Invalid(format!("could not convert string to float: {s:?}"))
+            })?;
+            if !v.is_finite() {
+                return Err(ObjError::Invalid(format!(
+                    "non-finite vertex coordinate: {s:?}"
+                )));
             }
-            "mtllib" => {
-                if let Some(name) = parts.get(1) {
-                    materials = parse_mtl(&path.with_file_name(name))?;
+            Ok(v)
+        };
+        for line in text.lines() {
+            let mut words = line.split_whitespace();
+            let Some(kw) = words.next() else {
+                continue;
+            };
+            match kw {
+                "v" => {
+                    let (Some(sx), Some(sy), Some(sz)) = (words.next(), words.next(), words.next())
+                    else {
+                        return Err(ObjError::Invalid(format!(
+                            "vertex line too short: {line:?}"
+                        )));
+                    };
+                    let (mut x, mut y, mut z) =
+                        (num(sx)? * scale, num(sy)? * scale, num(sz)? * scale);
+                    if let Some(m) = matrix {
+                        (x, y, z) = (
+                            m[0] * x + m[1] * y + m[2] * z,
+                            m[3] * x + m[4] * y + m[5] * z,
+                            m[6] * x + m[7] * y + m[8] * z,
+                        );
+                    }
+                    if ![x, y, z].iter().all(|v| v.is_finite()) {
+                        return Err(ObjError::Invalid(format!(
+                            "non-finite vertex coordinate: {line:?}"
+                        )));
+                    }
+                    verts.push(DVec3::new(x, y, z));
                 }
-            }
-            "usemtl" => current_mat = parts.get(1).and_then(|n| materials.get(*n).cloned()),
-            "o" => {
-                current_o = parts[1..].join(" ");
-                current_g.clear();
-            }
-            "g" => current_g = parts[1..].join(" "),
-            "s" => {
-                let v = parts
-                    .get(1)
-                    .map(|s| s.to_lowercase())
-                    .unwrap_or_else(|| "off".into());
-                current_smooth = if !v.is_empty() && v.chars().all(|c| c.is_ascii_digit()) {
-                    v.parse().unwrap_or(0)
-                } else {
-                    0
-                };
-            }
-            "f" => {
-                let mut idxs = Vec::new();
-                let mut ok = true;
-                for tok in &parts[1..] {
-                    match tok.split('/').next().unwrap_or("").parse::<i64>() {
-                        Ok(raw) => idxs.push(if raw > 0 {
-                            raw - 1
-                        } else {
-                            verts.len() as i64 + raw
-                        }),
-                        Err(_) => {
-                            ok = false;
-                            break;
-                        }
+                "mtllib" => {
+                    if let Some(name) = words.next() {
+                        materials = parse_mtl(&path.with_file_name(name))?;
                     }
                 }
-                if ok
-                    && idxs.len() >= 3
-                    && idxs.iter().all(|&i| 0 <= i && (i as usize) < verts.len())
-                {
-                    pending.push(Pending {
-                        loop_: idxs.iter().map(|&i| verts[i as usize]).collect(),
-                        mat: current_mat,
-                        smooth: current_smooth,
-                        piece: (current_o.clone(), current_g.clone()),
-                    });
+                "usemtl" => {
+                    current_color = words
+                        .next()
+                        .and_then(|n| materials.get(n))
+                        .copied()
+                        .flatten()
+                        .and_then(non_default_color);
                 }
+                "o" => {
+                    current_o = words.collect::<Vec<_>>().join(" ");
+                    current_g.clear();
+                    current_piece = None;
+                }
+                "g" => {
+                    current_g = words.collect::<Vec<_>>().join(" ");
+                    current_piece = None;
+                }
+                "s" => {
+                    let v = words
+                        .next()
+                        .map(str::to_lowercase)
+                        .unwrap_or_else(|| "off".into());
+                    current_smooth = if !v.is_empty() && v.chars().all(|c| c.is_ascii_digit()) {
+                        v.parse().unwrap_or(0)
+                    } else {
+                        0
+                    };
+                }
+                "f" => {
+                    let mut loop_ = Vec::with_capacity(4);
+                    let mut ok = true;
+                    for tok in words {
+                        match tok.split('/').next().unwrap_or("").parse::<i64>() {
+                            Ok(raw_idx) => {
+                                let i = if raw_idx > 0 {
+                                    raw_idx - 1
+                                } else {
+                                    verts.len() as i64 + raw_idx
+                                };
+                                if 0 <= i && (i as usize) < verts.len() {
+                                    loop_.push(verts[i as usize]);
+                                } else {
+                                    ok = false;
+                                    break;
+                                }
+                            }
+                            Err(_) => {
+                                ok = false;
+                                break;
+                            }
+                        }
+                    }
+                    if ok && loop_.len() >= 3 {
+                        let piece = *current_piece.get_or_insert_with(|| {
+                            piece_keys
+                                .insert_full((current_o.clone(), current_g.clone()))
+                                .0
+                        });
+                        pending.push(Pending {
+                            loop_,
+                            color: current_color,
+                            smooth: current_smooth,
+                            piece,
+                        });
+                    }
+                }
+                _ => {}
             }
-            _ => {}
         }
     }
 
-    let mut pieces: IndexMap<(String, String), Vec<&Pending>> = IndexMap::new();
-    for p in &pending {
-        pieces.entry(p.piece.clone()).or_default().push(p);
-    }
-    if pieces.len() > 1 {
+    if piece_keys.len() > 1 {
+        let mut by_piece: Vec<Vec<&Pending>> = vec![Vec::new(); piece_keys.len()];
+        for p in &pending {
+            by_piece[p.piece].push(p);
+        }
         let stem = path
             .file_stem()
             .map(|s| s.to_string_lossy().into_owned())
             .unwrap_or_default();
-        let g = pieces_group(scene, &stem, &pieces, &mut tick);
+        let g = pieces_group(scene, &stem, &piece_keys, &by_piece, &mut tick);
         scene.doc.groups.push(g);
         scene.version += 1;
         tick(1.0, "Done");
@@ -468,18 +544,22 @@ pub fn load_obj(
 
     if pending.len() > MAX_FUSE_LOOPS {
         let raw: Vec<Loop> = pending
-            .iter()
-            .map(|p| (p.loop_.clone(), face_attrs(&p.mat, p.smooth)))
+            .into_iter()
+            .map(|p| (p.loop_, face_attrs(p.color, p.smooth)))
             .collect();
         tick(0.5, "Merging coplanar faces…");
         let fused = fuse_coplanar_loops(&raw, 0.99999, false);
+        drop(raw);
         let n = fused.len().max(1);
         let mut target = Mesh::new();
-        for (k, item) in fused.into_iter().enumerate() {
+        for (k, (outer, holes, attrs, _originals)) in fused.into_iter().enumerate() {
             if k % 8192 == 0 {
                 tick(0.6 + 0.3 * k as f64 / n as f64, "Building the model…");
             }
-            add_fused(&mut target, vec![item]);
+            let f = target.add_face(&outer, &holes);
+            if let Some(a) = attrs {
+                target.face_mut(f).attrs.update(&a);
+            }
         }
         tick(0.92, "Smoothing edges…");
         finish_mesh(&mut target);
@@ -497,7 +577,7 @@ pub fn load_obj(
         for p in &pending {
             let f = target.add_face(&p.loop_, &[]);
             new_faces.insert(f);
-            if let Some(a) = face_attrs(&p.mat, p.smooth) {
+            if let Some(a) = face_attrs(p.color, p.smooth) {
                 target.face_mut(f).attrs.update(&a);
             }
             seed.extend(p.loop_.iter().copied());
