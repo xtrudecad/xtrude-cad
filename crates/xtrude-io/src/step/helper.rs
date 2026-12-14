@@ -6,6 +6,7 @@
 //! hangs it or exhausts its memory only ends the helper: the import fails
 //! with an error and the document is untouched. Cancel kills it.
 
+use std::ffi::OsString;
 use std::io::{BufRead, BufReader, Read};
 use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
@@ -54,6 +55,17 @@ impl HelperBackend {
     }
 }
 
+/// `path` as a command-line argument that cannot be mistaken for an option.
+fn file_arg(path: &Path) -> OsString {
+    if path.is_relative() && path.as_os_str().as_encoded_bytes().starts_with(b"-") {
+        let mut arg = OsString::from("./");
+        arg.push(path.as_os_str());
+        arg
+    } else {
+        path.as_os_str().to_os_string()
+    }
+}
+
 impl StepBackend for HelperBackend {
     fn name(&self) -> &str {
         "opencascade"
@@ -67,7 +79,7 @@ impl StepBackend for HelperBackend {
         cancel: Option<&AtomicBool>,
     ) -> Result<RawStep, StepError> {
         let spawned = Command::new(&self.program)
-            .arg(path)
+            .arg(file_arg(path))
             .arg("--chord-mm")
             .arg((tessellation.chord * 1000.0).to_string())
             .arg("--angle-deg")

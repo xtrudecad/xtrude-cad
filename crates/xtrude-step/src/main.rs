@@ -1,8 +1,8 @@
 // SPDX-License-Identifier: GPL-3.0-or-later
 // SPDX-FileCopyrightText: 2026 The Xtrude CAD Authors (see AUTHORS)
-//! `xtrude-step FILE [--chord-mm MM] [--angle-deg DEG]`: read a STEP file
-//! with OpenCascade, tessellate it, and write the result on stdout in the
-//! stream `xtrude_io::step::protocol` defines. Xtrude CAD runs it for
+//! `xtrude-step [--] FILE [--chord-mm MM] [--angle-deg DEG]`: read a STEP
+//! file with OpenCascade, tessellate it, and write the result on stdout in
+//! the stream `xtrude_io::step::protocol` defines. Xtrude CAD runs it for
 //! File › Import › STEP, so that a file OpenCascade fails on can only end
 //! this process. Progress lines and errors go to stderr; the exit code
 //! says how it went (`EXIT_*`).
@@ -13,12 +13,14 @@
 #[cfg(feature = "occt")]
 mod occt;
 
+use std::ffi::OsString;
+use std::path::Path;
 use std::process::ExitCode;
 
 use xtrude_io::step::protocol::EXIT_USAGE;
 use xtrude_io::step::Tessellation;
 
-const USAGE: &str = "usage: xtrude-step FILE [--chord-mm MM] [--angle-deg DEG]";
+const USAGE: &str = "usage: xtrude-step [--] FILE [--chord-mm MM] [--angle-deg DEG]";
 
 /// The command line.
 struct Args {
@@ -28,24 +30,46 @@ struct Args {
     tessellation: Tessellation,
 }
 
-fn parse_args(args: &[String]) -> Result<Args, String> {
+fn parse_args(args: &[OsString]) -> Result<Args, String> {
     let mut file = None;
     let mut t = Tessellation::default();
+    let mut options = true;
     let mut it = args.iter();
     while let Some(a) = it.next() {
-        let mut number = |what: &str| -> Result<f64, String> {
-            it.next()
-                .and_then(|v| v.parse::<f64>().ok())
-                .filter(|v| v.is_finite() && *v > 0.0)
-                .ok_or_else(|| format!("{what} needs a positive number"))
-        };
-        match a.as_str() {
-            "--chord-mm" => t.chord = number("--chord-mm")? / 1000.0,
-            "--angle-deg" => t.angle_deg = number("--angle-deg")?,
-            _ if a.starts_with("--") => return Err(format!("unknown option {a}")),
-            _ if file.is_none() => file = Some(a.clone()),
-            _ => return Err("one file only".into()),
+        if options {
+            let mut number = |what: &str| -> Result<f64, String> {
+                it.next()
+                    .and_then(|v| v.to_str())
+                    .and_then(|v| v.parse::<f64>().ok())
+                    .filter(|v| v.is_finite() && *v > 0.0)
+                    .ok_or_else(|| format!("{what} needs a positive number"))
+            };
+            match a.to_str() {
+                Some("--") => {
+                    options = false;
+                    continue;
+                }
+                Some("--chord-mm") => {
+                    t.chord = number("--chord-mm")? / 1000.0;
+                    continue;
+                }
+                Some("--angle-deg") => {
+                    t.angle_deg = number("--angle-deg")?;
+                    continue;
+                }
+                _ if a.as_encoded_bytes().starts_with(b"--") => {
+                    return Err(format!("unknown option {}", a.to_string_lossy()));
+                }
+                _ => {}
+            }
         }
+        if file.is_some() {
+            return Err("one file only".into());
+        }
+        let path = a
+            .to_str()
+            .ok_or_else(|| format!("file path is not valid UTF-8: {}", Path::new(a).display()))?;
+        file = Some(path.to_owned());
     }
     Ok(Args {
         file: file.ok_or("no file given")?,
@@ -58,8 +82,12 @@ fn exit(code: i32) -> ExitCode {
 }
 
 fn main() -> ExitCode {
-    let args: Vec<String> = std::env::args().skip(1).collect();
-    if args.iter().any(|a| a == "--version") {
+    let args: Vec<OsString> = std::env::args_os().skip(1).collect();
+    if args
+        .iter()
+        .take_while(|a| a.as_os_str() != "--")
+        .any(|a| a.as_os_str() == "--version")
+    {
         println!("xtrude-step {} ({})", env!("CARGO_PKG_VERSION"), backend());
         return ExitCode::SUCCESS;
     }
@@ -149,7 +177,7 @@ mod tests {
     use super::*;
 
     fn args(list: &[&str]) -> Result<Args, String> {
-        parse_args(&list.iter().map(|s| s.to_string()).collect::<Vec<_>>())
+        parse_args(&list.iter().map(OsString::from).collect::<Vec<_>>())
     }
 
     #[test]
@@ -163,6 +191,25 @@ mod tests {
     }
 
     #[test]
+    fn double_dash_ends_options() {
+        let a = args(&["--", "--bracket.step"]).unwrap();
+        assert_eq!(a.file, "--bracket.step");
+        let a = args(&["--chord-mm", "0.05", "--", "--bracket.step"]).unwrap();
+        assert_eq!(a.file, "--bracket.step");
+        assert!((a.tessellation.chord - 0.05e-3).abs() < 1e-15);
+        let a = args(&["--", "-bracket.step"]).unwrap();
+        assert_eq!(a.file, "-bracket.step");
+
+        // An unknown option before `--` is still refused, and options after
+        // `--` are not options.
+        let err = args(&["--fast", "--", "--bracket.step"]).err().unwrap();
+        assert!(err.contains("unknown option --fast"), "{err}");
+        assert!(args(&["--"]).is_err());
+        assert!(args(&["a.step", "--", "b.step"]).is_err());
+        assert!(args(&["--", "--bracket.step", "--chord-mm", "0.05"]).is_err());
+    }
+
+    #[test]
     fn bad_command_lines_are_refused() {
         assert!(args(&[]).is_err());
         assert!(args(&["a.step", "b.step"]).is_err());
@@ -170,5 +217,36 @@ mod tests {
         assert!(args(&["a.step", "--chord-mm", "-1"]).is_err());
         assert!(args(&["a.step", "--angle-deg", "nan"]).is_err());
         assert!(args(&["a.step", "--fast"]).is_err());
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn non_utf8_arguments_do_not_panic() {
+        use std::os::unix::ffi::OsStringExt;
+
+        let bad_file = OsString::from_vec(b"bad-\xff.step".to_vec());
+        let err = parse_args(&[bad_file]).err().unwrap();
+        assert!(err.contains("UTF-8"), "{err}");
+
+        let bad_dashed = OsString::from_vec(b"--bad-\xff.step".to_vec());
+        let err = parse_args(&[OsString::from("--"), bad_dashed.clone()])
+            .err()
+            .unwrap();
+        assert!(err.contains("UTF-8"), "{err}");
+
+        let err = parse_args(&[bad_dashed, OsString::from("part.step")])
+            .err()
+            .unwrap();
+        assert!(err.contains("unknown option"), "{err}");
+
+        let bad_num = OsString::from_vec(b"0.05\xff".to_vec());
+        let err = parse_args(&[
+            OsString::from("--chord-mm"),
+            bad_num,
+            OsString::from("part.step"),
+        ])
+        .err()
+        .unwrap();
+        assert!(err.contains("positive number"), "{err}");
     }
 }

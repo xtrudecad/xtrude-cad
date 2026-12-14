@@ -585,6 +585,52 @@ mod runner {
     }
 
     #[test]
+    fn test_relative_paths_starting_with_a_dash_cannot_look_like_options() {
+        let dir = TmpDir::new();
+        let stream = dir.join("stream.bin");
+        std::fs::write(&stream, encode(&assembly())).unwrap();
+        let args = dir.join("args.txt");
+        let helper = script(
+            &dir,
+            "helper",
+            &format!(
+                "printf '%s\\n' \"$@\" > '{}'\ncat '{}'",
+                args.display(),
+                stream.display()
+            ),
+        );
+        let backend = HelperBackend::new(&helper);
+        for (given, expected) in [
+            ("--bracket.step", "./--bracket.step"),
+            ("-bracket.step", "./-bracket.step"),
+            ("/tmp/--bracket.step", "/tmp/--bracket.step"),
+        ] {
+            loop {
+                match parse_step_with(
+                    &backend,
+                    Path::new(given),
+                    &Tessellation::default(),
+                    None,
+                    None,
+                ) {
+                    Err(StepError::Io(msg)) if msg.contains("busy") => continue,
+                    other => {
+                        other.unwrap();
+                        break;
+                    }
+                }
+            }
+            let lines = std::fs::read_to_string(&args).unwrap();
+            let got: Vec<&str> = lines.lines().collect();
+            assert_eq!(
+                got,
+                [expected, "--chord-mm", "0.01", "--angle-deg", "10"],
+                "{given}"
+            );
+        }
+    }
+
+    #[test]
     fn test_cancel_kills_the_helper() {
         let dir = TmpDir::new();
         let slow = script(&dir, "slow", "exec sleep 30");
