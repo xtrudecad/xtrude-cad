@@ -144,3 +144,93 @@ fn test_the_smoothing_group_never_reaches_the_model() {
         .iter()
         .all(|&f| m.face(f).attrs.smooth.is_none()));
 }
+
+#[test]
+fn test_suggest_unit_measures_a_constant_x_mesh() {
+    let tmp = TmpDir::new();
+    let p = tmp.join("yz.obj");
+    std::fs::write(&p, "v 5 0 0\nv 5 30000 0\nv 5 0 1000\nf 1 2 3\n").unwrap();
+    assert_eq!(obj::suggest_unit(&p), "mm");
+}
+
+#[test]
+fn test_suggest_unit_reads_tab_and_indented_vertices_and_skips_non_finite() {
+    let tmp = TmpDir::new();
+    let tabbed = tmp.join("tabbed.obj");
+    std::fs::write(
+        &tabbed,
+        "v\t0\t0\t0\nv\t30000\t0\t0\nv\t0\t30000\t0\nf 1 2 3\n",
+    )
+    .unwrap();
+    assert_eq!(obj::suggest_unit(&tabbed), "mm");
+
+    let indented = tmp.join("indented.obj");
+    std::fs::write(&indented, "  v 0 0 0\n\tv 500 0 0\n  v 0 500 0\nf 1 2 3\n").unwrap();
+    assert_eq!(obj::suggest_unit(&indented), "cm");
+
+    let non_finite = tmp.join("non_finite.obj");
+    std::fs::write(&non_finite, "v 0 0 0\nv 10 0 0\nv inf 0 0\nv 50000 nan 0\n").unwrap();
+    assert_eq!(obj::suggest_unit(&non_finite), "m");
+
+    let only_inf = tmp.join("only_inf.obj");
+    std::fs::write(&only_inf, "v inf 0 0\nv -inf 0 0\n").unwrap();
+    assert_eq!(obj::suggest_unit(&only_inf), "m");
+}
+
+#[test]
+fn test_non_finite_vertices_are_refused() {
+    let tmp = TmpDir::new();
+    for bad in [
+        "v nan 0 0",
+        "v 0 NaN 0",
+        "v inf 0 0",
+        "v 0 0 -inf",
+        "v infinity 0 0",
+    ] {
+        let p = tmp.join("bad_v.obj");
+        std::fs::write(&p, format!("{bad}\nv 1 0 0\nv 0 1 0\nf 1 2 3\n")).unwrap();
+        let mut s = Scene::new();
+        let err = obj::load_obj(&mut s, &p, None, 1.0, None).unwrap_err();
+        assert!(matches!(err, obj::ObjError::Invalid(_)), "got {err:?}");
+    }
+
+    let overflow = tmp.join("overflow.obj");
+    std::fs::write(&overflow, "v 1e308 0 0\nv 1 0 0\nv 0 1 0\nf 1 2 3\n").unwrap();
+    let mut s = Scene::new();
+    let err = obj::load_obj(&mut s, &overflow, None, 10.0, None).unwrap_err();
+    assert!(matches!(err, obj::ObjError::Invalid(_)), "got {err:?}");
+}
+
+#[test]
+fn test_non_finite_kd_is_refused() {
+    let tmp = TmpDir::new();
+    let obj_path = tmp.join("m.obj");
+    std::fs::write(
+        &obj_path,
+        "mtllib m.mtl\nv 0 0 0\nv 1 0 0\nv 0 1 0\nusemtl mat\nf 1 2 3\n",
+    )
+    .unwrap();
+
+    for bad_kd in [
+        "Kd NaN 0 0",
+        "Kd 0 nan 0",
+        "Kd inf 0 0",
+        "Kd 0 0 -inf",
+        "Kd 0 infinity 0",
+    ] {
+        std::fs::write(tmp.join("m.mtl"), format!("newmtl mat\n{bad_kd}\n")).unwrap();
+        let mut s = Scene::new();
+        let err = obj::load_obj(&mut s, &obj_path, None, 1.0, None).unwrap_err();
+        assert!(matches!(err, obj::ObjError::Invalid(_)), "got {err:?}");
+    }
+
+    // Finite values outside 0..=1 remain accepted without clamping.
+    std::fs::write(tmp.join("m.mtl"), "newmtl mat\nKd 1.5 -0.1 0.2\n").unwrap();
+    let mut s = Scene::new();
+    obj::load_obj(&mut s, &obj_path, None, 1.0, None).unwrap();
+    let m = s.mesh();
+    assert_eq!(
+        m.face(m.face_ids()[0]).attrs.paint.color,
+        Some([1.5, -0.1, 0.2])
+    );
+}
