@@ -1,12 +1,14 @@
 # openskp — relationship to OpenSKP
 
 A Rust SketchUp reader derived from the **read path** of [OpenSKP](https://github.com/iamahsanmehmood/openskp)
-(MIT, © 2024–2026 Ahsan Mehmood), from `packages/python/openskp` at
-commit `291700bc213655a00461838de71e5f206311e619`, the version Xtrude
-CAD's original Python code used. Xtrude uses exactly one entry point,
-`SkpFile.open(path).parse()`, and this crate implements what that call
-reaches, plus the one fix the Python code applied to it at run time
-(see Deviations).
+(MIT, © 2024–2026 Ahsan Mehmood). It started as a port of
+`packages/python/openskp` at commit
+`291700bc213655a00461838de71e5f206311e619` and now also incorporates the
+read-only fixes ported from `packages/rust` at tag `v1.8.0` (`fe47a09`),
+plus classic dimension endpoint resolution (`#840` / `#848`) from `main`
+commit `0d7a1b02d1e0d643f0cfdb4eaadc6c7fa69e29ac`. Xtrude uses one entry
+point, `SkpFile.open(path).parse()`, and this crate implements what that
+call reaches (see Deviations).
 
 The crate keeps OpenSKP's MIT licence (see `LICENSE`) and has no
 `xtrude-*` dependencies, so it can move to its own repository or to
@@ -38,19 +40,28 @@ with NaN) is in `py`.
 
 ## Deviations
 
-- **Classic dimensions anchored inside groups** (iamahsanmehmood/openskp#384).
-  The pinned `_read_dimlinear` skips a fixed 42/82 bytes after each
-  connection reference, which is right only while the instance-path lists
-  that follow are empty; on a dimension anchored inside nested groups the
-  read slides off the record and the root list stops early (a 2018 house
-  opened with 2 of its 72 root entities). The Python code patched the
-  reader at run time (`formats/openskp_compat.py`); here
-  `legacy::read_dimlinear` reads the paths (`connection_paths`,
-  `path_ref`) as its own behaviour, so the golden dumps are made with the
-  patch applied. Provenance: the fix comes from the Python code (GPL, by
-  the IngeTrazo contributors); it reads a byte layout upstream tracks in
-  #384, and is kept here under the crate's MIT licence so the crate stays
-  usable on its own.
+- **Upstream v1.8.0 (and `#840`) reader fixes ported.** Beyond the pinned
+  `291700bc` read path, this crate ports the read-only fixes from upstream
+  OpenSKP `v1.8.0` (and `#840` / `#848` on `main`):
+  - Hostile-file & robustness guards: 64-level VFF TLV and attribute-dictionary
+    recursion cap (`#496`), iterative `meta.dat` `6400` wrapper traversal
+    (`#497`), strict top-level `F401` truncation check (`#498`, `#588`),
+    4 GiB+ wrapped 32-bit TLV length recovery, 64-level classic MFC object and
+    attribute-array recursion cap (`#557`), unpaired UTF-16 surrogate
+    replacement (`#500`), and `SkpModel::unread_root_entities` (`#552`).
+  - Classic & VFF format compatibility: SketchUp 2019/2020 tag line styles
+    (`CCustomLineStyle`, `#514`), excluding VFF `materials/Layer_<tag>/` tag
+    colour records from `SkpModel::materials` (`#551`), SketchUp 3/4/5/6 and
+    zero-material v18/2019/2020 C-API edge cases (`#284`, `#373`, `#377`,
+    `#385`, `#396`, `#486`, `#534`).
+  - Styles, definitions, annotations & scenes: VFF style face colour item ids
+    `2002`/`2003` with ABGR channel order, classic `CSkpStyle` parsing,
+    `Definition::is_group` (`#446`), full-vertex dimension connection points
+    (`#474`) and nested-instance/multi-target classic `CDimensionLinear`
+    endpoint resolution (`#840`, superseding the earlier `#384` deviation),
+    leaderless and anchored classic `CText` records and `CEdge` vertex checks
+    (`#592`), VFF scenes without a camera (`#447`), and classic scene-list
+    parsing (`#632`, `#661`, `#754`).
 - **`SkpModel.layer_names`**, an addition: `full_parse`'s
   `layer_id_to_name`, which Python keeps internal, so a consumer can name
   the raw layer ids of `Face.layer` and `Edge.layer`. The golden dumps do
@@ -58,21 +69,18 @@ with NaN) is in `py`.
 - **Errors.** `SkpFile::open` returns `Error::NotFound` / `Error::NotSkp`
   where Python raises `FileNotFoundError` / `ValueError`. Every other
   failure is an `SkpParseError`, also where Python lets a bare exception
-  escape `parse()` (`KeyError` for a missing `model.dat`, `TypeError` on a
-  scene record without its name or camera record, a record of the wrong
-  kind behind a classic reference). Where Python fails, this fails; only
-  the error type differs.
+  escape `parse()` (`KeyError` for a missing `model.dat`, a record of the
+  wrong kind behind a classic reference). Where Python fails, this fails;
+  only the error type differs.
 - **Exception classes in the classic walker.** `legacy::LegacyError` keeps
   Python's classes apart because the walk treats them differently: an
   entity list recovers only from a `LegacyParseError`, the slot-base retry
   also from `struct.error`, `IndexError` and `UnicodeDecodeError`, and the
   scene scan from the first two.
-- **Nesting depth.** Python stopped a hostile, deeply nested file with
-  `RecursionError` at about 1000 frames. `parse_tlv_recursive` stops at
-  `MAX_TLV_DEPTH` (960) with an `SkpParseError` (`stage=tlv_walk`); the
-  classic walker stops at 250 nested records (`legacy::MAX_DEPTH`, about
-  where Python's frames ran out), without trying another slot base, as a
-  `RecursionError` did not.
+- **Nesting depth.** Both `parse_tlv_recursive` (`MAX_TLV_DEPTH`, 64) and the
+  classic walker (`legacy::MAX_DEPTH`, 64) stop deeply nested files with an
+  `SkpParseError` (`stage=tlv_walk` / `stage=legacy_walk`), without retrying
+  another slot base or masking the error as a partial root read.
 - **Out-of-range reads.** The `tlv` primitives (`read_u32`, `read_f64`,
   `parse_var_int`) return `None` where Python raises `struct.error`. Inside
   the walks a read past the end fails the parse, as Python's exception
@@ -152,7 +160,16 @@ Also here:
 - `tests/it/test_robustness.rs`: every fixture truncated, with bytes flipped
   and spans zeroed (and VFF `model.dat` mutated inside a valid ZIP) gives
   an error, never a panic.
-- `tests/it/test_openskp_compat.rs`: the Xtrude test of the #384 fix.
+- `tests/it/test_openskp_compat.rs`: tests classic dimension connection-path
+  parsing (`legacy::connection_paths`).
+- `tests/it/test_hardening.rs`: hostile-file and robustness guards (64-level
+  TLV/classic recursion limits, iterative `meta.dat` wrapper traversal,
+  truncated top-level `F401`, 4 GiB+ length recovery, unpaired UTF-16
+  surrogates, `unread_root_entities`).
+- `tests/it/test_compat.rs`: classic and VFF format compatibility tests
+  (`CCustomLineStyle`, VFF `Layer_<tag>` exclusion, SketchUp 3–6, v18–2020
+  edge cases, VFF/classic styles, `Definition::is_group`, annotations, and
+  saved scenes).
 
 ## Golden parses
 
@@ -161,15 +178,17 @@ Also here:
 `legacy_v2014_synthetic.skp`, `legacy_v7_synthetic.skp`,
 `single_material_v17.skp`; MIT, annotated in the workspace `REUSE.toml`;
 see Fixtures, below)
-and, next to each, `<name>.expected.json`: the Python OpenSKP parse
-(with the #384 fix applied), dumped as canonical JSON. The dump
-covers every field of `SkpModel`, mappings as `[key, value]` pairs in
-order, attribute values with their Python type, texture bytes as length
-and FNV-1a hash. `tests/it/test_golden.rs` dumps the Rust parse the same way
-(`tests/it/common/dump.rs`) and reports the first differing path.
+and, next to each, `<name>.expected.json`: originally the Python OpenSKP
+parse at `291700bc` (with `#384`), updated on 2026-12-14 for the `v1.8.0`
+port with each changed value checked against upstream's Rust reader
+(`v1.8.0`, and `main` commit `0d7a1b0` for `#840`). The dump covers every
+field of `SkpModel` (except `layer_names`), mappings as `[key, value]`
+pairs in order, attribute values with their Python type, texture bytes as
+length and FNV-1a hash. `tests/it/test_golden.rs` dumps the Rust parse the
+same way (`tests/it/common/dump.rs`) and reports the first differing path.
 
-All seven fixtures are identical (floats within 1e-9). The expected
-dumps are frozen references: do not regenerate them.
+All seven fixtures match (floats within 1e-9). The expected dumps are
+frozen again from this state: do not regenerate them.
 
 To dump the Rust parse of any file, or compare it with a dump in the same
 format:

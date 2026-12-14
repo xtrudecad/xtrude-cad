@@ -354,6 +354,8 @@ pub struct Definition {
     pub shadows_face_sun: bool,
     /// Backs an Image entity: one textured quad.
     pub is_image: bool,
+    /// Group definition rather than a named component definition (#446).
+    pub is_group: bool,
 }
 
 impl Default for Definition {
@@ -374,6 +376,7 @@ impl Default for Definition {
             always_faces_camera: false,
             shadows_face_sun: false,
             is_image: false,
+            is_group: false,
         }
     }
 }
@@ -402,6 +405,10 @@ pub struct SkpModel {
     /// raw ids of `Face.layer` and `Edge.layer`. An addition of this crate:
     /// Python OpenSKP keeps the table inside `full_parse`.
     pub layer_names: IndexMap<i64, String>,
+    /// How many top-level entities of a classic (pre-2021) file could not be
+    /// read because the root entity list stopped early (burned phantom
+    /// connection-point slots subtracted). Always 0 for VFF files (#552).
+    pub unread_root_entities: usize,
 }
 
 impl Default for SkpModel {
@@ -418,6 +425,7 @@ impl Default for SkpModel {
             styles: Vec::new(),
             units: None,
             layer_names: IndexMap::new(),
+            unread_root_entities: 0,
         }
     }
 }
@@ -532,6 +540,7 @@ impl SkpModel {
 
         model.styles = parsed.styles;
         model.layer_names = parsed.layer_id_to_name;
+        model.unread_root_entities = parsed.unread_root_entities;
         model
     }
 }
@@ -549,6 +558,7 @@ fn convert_definition(
         always_faces_camera: d.always_faces_camera,
         shadows_face_sun: d.shadows_face_sun,
         is_image: d.is_image,
+        is_group: d.is_group,
         ..Default::default()
     };
     for (v_id, [x, y, z]) in b.vertices {

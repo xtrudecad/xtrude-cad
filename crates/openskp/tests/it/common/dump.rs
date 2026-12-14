@@ -121,6 +121,7 @@ pub fn definition(d: &Definition) -> Value {
         "always_faces_camera": d.always_faces_camera,
         "shadows_face_sun": d.shadows_face_sun,
         "is_image": d.is_image,
+        "is_group": d.is_group,
     })
 }
 
@@ -148,6 +149,7 @@ pub fn dump(model: &SkpModel) -> Value {
         "styles": model.styles.iter().map(|s| json!({
             "name": s.name, "front_color": s.front_color, "back_color": s.back_color,
         })).collect::<Vec<_>>(),
+        "unread_root_entities": model.unread_root_entities,
     })
 }
 

@@ -124,6 +124,7 @@ pub struct RawDefinition {
     pub always_faces_camera: bool,
     pub shadows_face_sun: bool,
     pub is_image: bool,
+    pub is_group: bool,
     pub builder: GeometryBuilder,
 }
 
@@ -191,6 +192,8 @@ pub struct Parsed {
     /// The `"ROOT"` entry, when present.
     pub root: Option<RawDefinition>,
     pub styles: Vec<Style>,
+    /// Unread top-level entities when a classic root entity list stops early (#552).
+    pub unread_root_entities: usize,
 }
 
 impl Default for Parsed {
@@ -210,6 +213,7 @@ impl Default for Parsed {
             defs: IndexMap::new(),
             root: None,
             styles: Vec::new(),
+            unread_root_entities: 0,
         }
     }
 }

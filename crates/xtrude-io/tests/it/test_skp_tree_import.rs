@@ -166,3 +166,104 @@ fn test_a_large_model_still_takes_the_flattened_path() {
         .unwrap();
     assert!(payload.placements.is_empty());
 }
+
+#[test]
+fn test_homogeneous_instance_scale_term() {
+    // A 100 in square placed with m[12] = 0.01 and translation (2000, 0, 0)
+    // must import as a 1 in square at x = 20 in (#444).
+    let mut defn = openskp::Definition {
+        id: 10,
+        name: "BigCube".into(),
+        ..Default::default()
+    };
+    for (id, x, y) in [
+        (1, 0.0, 0.0),
+        (2, 100.0, 0.0),
+        (3, 100.0, 100.0),
+        (4, 0.0, 100.0),
+    ] {
+        defn.vertices
+            .insert(id, openskp::Vertex { id, x, y, z: 0.0 });
+    }
+    for (id, v1_id, v2_id) in [(10, 1, 2), (11, 2, 3), (12, 3, 4), (13, 4, 1)] {
+        defn.edges.insert(
+            id,
+            openskp::Edge {
+                id,
+                v1_id,
+                v2_id,
+                ..Default::default()
+            },
+        );
+    }
+    defn.faces.insert(
+        20,
+        openskp::Face {
+            id: 20,
+            loops: vec![vec![(10, 1), (11, 1), (12, 1), (13, 1)]],
+            ..Default::default()
+        },
+    );
+    let inst = Instance {
+        name: "scaled".into(),
+        ref_idx: Some(10),
+        matrix: vec![
+            1.0, 0.0, 0.0, //
+            0.0, 1.0, 0.0, //
+            0.0, 0.0, 1.0, //
+            2000.0, 0.0, 0.0, //
+            0.01,
+        ],
+        ..Default::default()
+    };
+    let root = empty_defn(0, "ROOT_MODEL", vec![inst]);
+    let scene = scene_of(&model(root, vec![defn]));
+    let g = scene
+        .doc
+        .groups
+        .iter()
+        .find(|g| g.name == "scaled")
+        .unwrap();
+    let mesh = scene.doc.meshes.get(&g.mesh).unwrap();
+    let m = g.xform.unwrap_or_default();
+    let xs: Vec<f64> = mesh
+        .verts
+        .iter()
+        .map(|(_, v)| m.project_point(v.position).x)
+        .collect();
+    let min_x = xs.iter().copied().fold(f64::INFINITY, f64::min);
+    let max_x = xs.iter().copied().fold(f64::NEG_INFINITY, f64::max);
+    let inch = adapter::INCH;
+    assert!((min_x - 20.0 * inch).abs() < 1e-9, "min_x={min_x}");
+    assert!((max_x - 21.0 * inch).abs() < 1e-9, "max_x={max_x}");
+}
+
+#[test]
+fn test_definition_is_group_flag_sets_kind() {
+    let mut grp_def = tri_def(11, "CustomName", vec![]);
+    grp_def.is_group = true;
+    let cmp_def = tri_def(12, "RealComponent", vec![]);
+    let root = empty_defn(
+        0,
+        "ROOT_MODEL",
+        vec![
+            named(ins(11, 0.0), "my_group"),
+            named(ins(12, 0.0), "my_comp"),
+        ],
+    );
+    let scene = scene_of(&model(root, vec![grp_def, cmp_def]));
+    let g = scene
+        .doc
+        .groups
+        .iter()
+        .find(|g| g.name == "my_group")
+        .unwrap();
+    let c = scene
+        .doc
+        .groups
+        .iter()
+        .find(|g| g.name == "my_comp")
+        .unwrap();
+    assert!(!g.component, "is_group=true should import as a group");
+    assert!(c.component, "is_group=false should import as a component");
+}

@@ -7,9 +7,11 @@
 
 mod common;
 
+mod test_compat;
 mod test_container;
 mod test_edge_surfacing;
 mod test_golden;
+mod test_hardening;
 mod test_legacy_pre2014_instance_guid;
 mod test_legacy_single_material;
 mod test_legacy_v20_filler;

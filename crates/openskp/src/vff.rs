@@ -764,17 +764,8 @@ fn find_page_node<'a>(top: &TlvNode<'a>) -> Option<&'a [u8]> {
     top.children.iter().find_map(find_page_node)
 }
 
-/// `_tlv_items` of a record that must exist: Python calls `len(None)` on
-/// a missing one, and the `TypeError` fails the whole parse.
-fn required_items<'a>(p: Option<&'a [u8]>, what: &str) -> R<Option<TlvItems<'a>>> {
-    match p {
-        Some(p) => Ok(tlv_items(p)),
-        None => Err(Fault(format!("scene record without {what}"))),
-    }
-}
-
 /// `_parse_pages`: the saved scenes in a `0702` payload (`6D60 > 6D61 >`
-/// one `7148` per page). A page without eye and target is dropped.
+/// one `7148` per page). Scenes without a saved camera are kept (#447).
 pub fn parse_pages(payload: Option<&[u8]>) -> R<Vec<RawPage>> {
     let Some(payload) = payload else {
         return Ok(Vec::new());
@@ -797,17 +788,17 @@ pub fn parse_pages(payload: Option<&[u8]>) -> R<Vec<RawPage>> {
                     continue;
                 };
                 let mut page = RawPage::default();
-                let head = required_items(tlv_find(&items, 0x6F54), "6F54")?;
+                let head = tlv_find(&items, 0x6F54).and_then(tlv_items);
                 if let Some(name) = head.as_deref().and_then(|h| tlv_find(h, 0x6F55)) {
                     if !name.is_empty() {
                         page.name = py::utf8_replace(name);
                     }
                 }
-                let cam_wrap = required_items(tlv_find(&items, 0x714A), "714A")?;
-                let cam = match cam_wrap.as_deref() {
-                    Some(w) if !w.is_empty() => required_items(tlv_find(w, 0x34BC), "34BC")?,
-                    _ => None,
-                };
+                let cam_wrap = tlv_find(&items, 0x714A).and_then(tlv_items);
+                let cam = cam_wrap
+                    .as_deref()
+                    .and_then(|w| tlv_find(w, 0x34BC))
+                    .and_then(tlv_items);
                 if let Some(cam) = cam.filter(|c| !c.is_empty()) {
                     page.eye = vec3(tlv_find(&cam, 0x34BD));
                     page.target = vec3(tlv_find(&cam, 0x34BE));
@@ -834,9 +825,8 @@ pub fn parse_pages(payload: Option<&[u8]>) -> R<Vec<RawPage>> {
                         off += 1 + ln;
                     }
                 }
-                if page.eye.is_some() && page.target.is_some() {
-                    pages.push(page);
-                }
+                // Keep scenes that do not save a camera (#447).
+                pages.push(page);
             }
         }
     }
@@ -925,9 +915,11 @@ impl Walk {
                                 }
                             }
                         }
-                        // Definition kind: 2 backs an Image entity.
+                        // Definition kind: 0 component, 1 group (#446), 2 image.
                         T8315 if !child.payload.is_empty() => {
-                            d.is_image = var_int_all(child.payload) == 2;
+                            let kind = var_int_all(child.payload);
+                            d.is_group = kind == 1;
+                            d.is_image = kind == 2;
                         }
                         _ => {}
                     }
@@ -967,6 +959,7 @@ pub fn full_parse(mut zf: VffArchive) -> Result<Parsed, SkpParseError> {
 
     // Layer colours come from `Layer_<name>` materials, which carry no
     // visibility; that comes from the layer manager (`collect_layers`).
+    let mut raw_material_entries = Vec::new();
     for name in &names {
         if !(name.ends_with("material.xml") && name.starts_with("materials/")) {
             continue;
@@ -976,20 +969,7 @@ pub fn full_parse(mut zf: VffArchive) -> Result<Parsed, SkpParseError> {
             continue;
         };
         let folder = name.split('/').nth(1).unwrap_or_default().to_string();
-        if let Some(layer) = mat.name.strip_prefix("Layer_") {
-            parsed.layer_colors.insert(
-                layer.to_string(),
-                (mat.color[0], mat.color[1], mat.color[2]),
-            );
-            parsed.layer_hidden.insert(layer.to_string(), false);
-        }
-        let mat_name = mat.name.clone();
-        parsed.material_data.push(mat);
-        let ix = parsed.material_data.len() - 1;
-        parsed.materials.insert(mat_name, ix);
-        if !folder.is_empty() {
-            parsed.materials_by_folder.insert(folder, ix);
-        }
+        raw_material_entries.push((folder, mat));
     }
 
     // The thumbnail is read (and so size-checked) though nothing keeps it.
@@ -1026,6 +1006,37 @@ pub fn full_parse(mut zf: VffArchive) -> Result<Parsed, SkpParseError> {
         })?;
         if page_node.is_none() {
             page_node = find_page_node(&el);
+        }
+    }
+
+    // Keep VFF tag colour records (materials/Layer_<tag>/) out of the model's
+    // material list unless a C832 material-manager entry references that folder
+    // (#551). Real user materials whose name starts with "Layer_" stay.
+    let real_material_folders: std::collections::HashSet<&str> = walk
+        .material_id_to_name
+        .values()
+        .map(String::as_str)
+        .collect();
+    for (folder, mat) in raw_material_entries {
+        if let Some(tag_name) = mat.name.strip_prefix("Layer_") {
+            if !real_material_folders.contains(folder.as_str()) {
+                parsed.layer_colors.insert(
+                    tag_name.to_string(),
+                    (mat.color[0], mat.color[1], mat.color[2]),
+                );
+                parsed
+                    .layer_hidden
+                    .entry(tag_name.to_string())
+                    .or_insert(false);
+                continue;
+            }
+        }
+        let mat_name = mat.name.clone();
+        parsed.material_data.push(mat);
+        let ix = parsed.material_data.len() - 1;
+        parsed.materials.insert(mat_name, ix);
+        if !folder.is_empty() {
+            parsed.materials_by_folder.insert(folder, ix);
         }
     }
 
