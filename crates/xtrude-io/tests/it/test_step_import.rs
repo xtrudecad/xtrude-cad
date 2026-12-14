@@ -248,3 +248,22 @@ fn test_a_malformed_file_fails_without_a_payload() {
         "{result:?}"
     );
 }
+
+#[cfg(unix)]
+#[test]
+fn test_a_non_utf8_path_fails_without_a_panic() {
+    use std::ffi::OsString;
+    use std::os::unix::ffi::OsStringExt;
+
+    let Some(h) = helper() else { return };
+    let dir = common::TmpDir::new();
+    let path = dir.0.join(OsString::from_vec(b"bad-\xff.step".to_vec()));
+    let result = parse_step_with(&h, &path, &Tessellation::default(), None, None);
+    match result {
+        Err(StepError::Read(msg)) => {
+            assert!(!msg.contains("panicked"), "{msg}");
+            assert!(msg.contains("UTF-8"), "{msg}");
+        }
+        other => panic!("expected StepError::Read, got {other:?}"),
+    }
+}
