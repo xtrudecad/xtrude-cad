@@ -9,7 +9,7 @@ use std::path::PathBuf;
 use xtrude_model::settings::{self, keys};
 
 use xtrude_app::gpu_fallback::{self, Outcome};
-use xtrude_app::platform_choice::{self, ENV_OVERRIDE, WAYLAND, XCB};
+use xtrude_app::platform_choice::{self, ENV_OVERRIDE};
 use xtrude_app::shell::XtrudeApp;
 use xtrude_app::window::MainWindow;
 use xtrude_app::APP_ID;
@@ -147,6 +147,7 @@ fn event_loop_hook(backend: Option<&str>) -> Option<eframe::EventLoopBuilderHook
     {
         use winit::platform::wayland::EventLoopBuilderExtWayland;
         use winit::platform::x11::EventLoopBuilderExtX11;
+        use xtrude_app::platform_choice::{WAYLAND, XCB};
         match backend {
             Some(XCB) => {
                 return Some(Box::new(|b| {
@@ -170,6 +171,7 @@ fn restart_under_x11() {
     #[cfg(unix)]
     {
         use std::os::unix::process::CommandExt;
+        use xtrude_app::platform_choice::XCB;
         let Ok(exe) = std::env::current_exe() else {
             return;
         };
