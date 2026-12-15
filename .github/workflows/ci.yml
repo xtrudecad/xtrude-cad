@@ -30,6 +30,28 @@ jobs:
   checks:
     uses: ./.github/workflows/checks.yml
 
+  # Native MSVC build and tests on Windows. Not `scripts/check.sh`: its
+  # formatting, licence and packaging checks do not depend on the platform
+  # and already run on Linux.
+  windows:
+    runs-on: windows-2022
+    defaults:
+      run:
+        shell: bash
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      # rustup reads `rust-toolchain.toml`; install it before the cache
+      # step, which keys on the compiler version.
+      - name: Install the pinned toolchain
+        run: rustup toolchain install
+      - uses: Swatinem/rust-cache@6323deb102c322ba6fcbdcafc7e3dddab59af2b6 # v2.9.2
+      - name: Lint with clippy
+        run: cargo clippy --workspace --all-targets --locked -- -D warnings
+      - name: Run the tests
+        run: cargo test --workspace --locked
+
   # The desktop integration files, validated with the freedesktop tools,
   # and the workflows, with actionlint (no Rust build).
   packaging:
