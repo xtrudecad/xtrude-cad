@@ -1,0 +1,97 @@
+# SPDX-License-Identifier: GPL-3.0-or-later
+# SPDX-FileCopyrightText: 2026 The Xtrude CAD Authors (see AUTHORS)
+# Adds the Debian package to a release made before the package existed
+# (0.1.1 and older): run by hand, with the release's tag. It builds the
+# tag's source with this commit's packaging (deb.yml), attests the
+# package, attaches it to the release and adds its line to the release's
+# SHA256SUMS. The tag does not move and no other file changes.
+#
+# A release that already has the package is refused: a published file
+# is never replaced. Releases tagged since are built with their package
+# by release.yml and do not need this.
+name: deb-existing-release
+
+on:
+  workflow_dispatch:
+    inputs:
+      tag:
+        description: The release's tag (vX.Y.Z)
+        type: string
+        required: true
+
+permissions:
+  contents: read
+
+jobs:
+  # Before the long build: the release exists and has no Debian package.
+  release-exists:
+    runs-on: ubuntu-24.04
+    steps:
+      - name: Look at the release
+        env:
+          GH_TOKEN: ${{ github.token }}
+          GH_REPO: ${{ github.repository }}
+          TAG: ${{ inputs.tag }}
+        run: |
+          if [[ ! "$TAG" =~ ^v[0-9]+\.[0-9]+\.[0-9]+(-[0-9A-Za-z.]+)?$ ]]; then
+              echo "error: '$TAG' is not a release tag (vX.Y.Z)" >&2
+              exit 1
+          fi
+          assets="$(gh release view "$TAG" --json assets --jq '.assets[].name')"
+          echo "$assets"
+          if grep -q '\.deb$' <<<"$assets"; then
+              echo "error: the release $TAG already has a Debian package" >&2
+              exit 1
+          fi
+          grep -qx SHA256SUMS <<<"$assets" ||
+              { echo "error: the release $TAG has no SHA256SUMS" >&2; exit 1; }
+
+  deb:
+    needs: release-exists
+    uses: ./.github/workflows/deb.yml
+    with:
+      release-tag: ${{ inputs.tag }}
+      source-ref: refs/tags/${{ inputs.tag }}
+
+  # The package and the new SHA256SUMS, each with a build attestation,
+  # as the release's other files have.
+  attach:
+    needs: deb
+    runs-on: ubuntu-24.04
+    permissions:
+      contents: write
+      id-token: write
+      attestations: write
+    env:
+      GH_TOKEN: ${{ github.token }}
+      GH_REPO: ${{ github.repository }}
+      TAG: ${{ inputs.tag }}
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        with:
+          name: deb
+          path: assets
+      - name: Add the package to the release's checksums
+        run: |
+          gh release download "$TAG" --pattern SHA256SUMS --dir assets
+          scripts/release/add_checksum.sh assets/SHA256SUMS assets/*.deb
+          cat assets/SHA256SUMS
+          (cd assets && sha256sum -c --ignore-missing SHA256SUMS)
+      # As in release.yml: no attestations in a private repository.
+      - uses: actions/attest-build-provenance@4d101475d8b20a2381f78447822ac1eab6504dd8 # v4.2.2
+        if: ${{ !github.event.repository.private }}
+        with:
+          subject-path: assets/*
+      - name: No attestations in a private repository
+        if: ${{ github.event.repository.private }}
+        run: |
+          echo "::warning::Private repository: the added files have no build attestations."
+      # The package first, without --clobber: it fails if the release
+      # got one meanwhile, and the checksums then stay as they were.
+      - name: Attach the package and the checksums
+        run: |
+          gh release upload "$TAG" assets/*.deb
+          gh release upload "$TAG" assets/SHA256SUMS --clobber

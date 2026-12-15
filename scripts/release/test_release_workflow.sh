@@ -6,9 +6,11 @@
 # that run before and after the build: check_tag.sh (the tag names the
 # workspace version), prerelease.sh (a pre-release tag makes a
 # pre-release draft), release_notes.py (the draft's notes from the
-# metainfo) and flatpak_lint_exceptions.py (the Flatpak job's screenshot
-# mirroring and lint exceptions; file:// URLs keep it offline). scripts/check.sh runs it, so a mistake shows on every push,
-# not at release time.
+# metainfo), flatpak_lint_exceptions.py (the Flatpak job's screenshot
+# mirroring and lint exceptions; file:// URLs keep it offline) and
+# add_checksum.sh (the checksum of a file added to an existing release).
+# scripts/check.sh runs it, so a mistake shows on every push, not at
+# release time.
 set -euo pipefail
 HERE="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
 TMP="$(mktemp -d)"
@@ -186,6 +188,44 @@ grep -q '^::warning ' "$TMP/out" || fail "flatpak_lint_exceptions.py does not wa
 if "$HERE/flatpak_lint_exceptions.py" "$TMP/shots.xml" >/dev/null 2>&1; then
     fail "flatpak_lint_exceptions.py accepted missing arguments"
 fi
+
+# add_checksum.sh (deb-existing-release.yml): the new file's line goes in
+# by name, the other lines stay, and the list still checks; a file the
+# list names, a list that is not one and missing arguments are refused.
+mkdir -p "$TMP/sums"
+echo tarball >"$TMP/sums/app-1.0.0-x86_64-linux.tar.gz"
+echo flatpak >"$TMP/sums/app-1.0.0-x86_64.flatpak"
+echo deb >"$TMP/sums/app-1.0.0-debian13-amd64.deb"
+(cd "$TMP/sums" && sha256sum -- *.tar.gz *.flatpak >SHA256SUMS)
+cp "$TMP/sums/SHA256SUMS" "$TMP/sums.before"
+if ! "$HERE/add_checksum.sh" "$TMP/sums/SHA256SUMS" "$TMP/sums/app-1.0.0-debian13-amd64.deb" >"$TMP/out" 2>&1; then
+    fail "add_checksum.sh failed: $(cat "$TMP/out")"
+fi
+want="$(cd "$TMP/sums" && sha256sum -- app-1.0.0-debian13-amd64.deb)
+$(cat "$TMP/sums.before")"
+[[ "$(cat "$TMP/sums/SHA256SUMS")" == "$want" ]] ||
+    fail "add_checksum.sh wrote:
+$(cat "$TMP/sums/SHA256SUMS")
+expected:
+$want"
+(cd "$TMP/sums" && sha256sum -c --quiet SHA256SUMS) || fail "the list add_checksum.sh wrote does not check"
+expect_refused() {
+    local name="$1" want="$2" got=0 before
+    shift 2
+    before="$(cat "$TMP/sums/SHA256SUMS")"
+    "$HERE/add_checksum.sh" "$@" >/dev/null 2>&1 || got=$?
+    [[ "$got" == "$want" ]] || fail "add_checksum.sh on $name exited $got, expected $want"
+    [[ "$(cat "$TMP/sums/SHA256SUMS")" == "$before" ]] || fail "add_checksum.sh on $name changed the list"
+}
+expect_refused "a file already listed" 1 "$TMP/sums/SHA256SUMS" "$TMP/sums/app-1.0.0-debian13-amd64.deb"
+expect_refused "a missing file" 2 "$TMP/sums/SHA256SUMS" "$TMP/sums/missing.deb"
+expect_refused "no file" 2 "$TMP/sums/SHA256SUMS"
+echo "not a checksum list" >"$TMP/notes.txt"
+echo other >"$TMP/sums/other.deb"
+got=0
+"$HERE/add_checksum.sh" "$TMP/notes.txt" "$TMP/sums/other.deb" >/dev/null 2>&1 || got=$?
+[[ "$got" == 1 ]] || fail "add_checksum.sh accepted a file that is not a checksum list (exit $got)"
+[[ "$(cat "$TMP/notes.txt")" == "not a checksum list" ]] || fail "add_checksum.sh changed a file that is not a checksum list"
 
 if [[ $failed -ne 0 ]]; then
     echo "release workflow helper tests failed" >&2
