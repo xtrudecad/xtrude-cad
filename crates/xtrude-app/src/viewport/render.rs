@@ -1204,7 +1204,7 @@ fn mapped_loops(
 
 /// A long solid line toward + and evenly spaced short
 /// dashes toward −, for one drawing axis. The solid line is cut to what
-/// `camera` sees in depth (see [`OrbitCamera::clip_to_depth`]).
+/// `camera` sees (see [`OrbitCamera::clip_to_view`]).
 pub fn push_axis(
     f: &mut FrameData,
     camera: &OrbitCamera,
@@ -1214,7 +1214,7 @@ pub fn push_axis(
 ) {
     let o = xtrude_core::axes::origin();
     let d = xtrude_core::axes::axis(axis);
-    if let Some((a, b)) = camera.clip_to_depth(o, o + d * 1.0e5) {
+    if let Some((a, b)) = camera.clip_to_view(o, o + d * 1.0e5) {
         f.push_line(a, b, color);
     }
     let dash = spacing * 0.18;

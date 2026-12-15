@@ -23,6 +23,11 @@ pub const MAX_DISTANCE: f64 = 10000.0;
 /// around the view stay between the planes.
 const PARALLEL_VIEW_REACH: f64 = 16.0;
 
+/// How far past the edges of the view [`OrbitCamera::clip_to_view`] keeps
+/// a segment, as a factor of the view's half width and half height: its
+/// cut ends are off screen, and close enough for any rasteriser.
+pub const VIEW_CLIP_MARGIN: f64 = 2.0;
+
 /// Camera that orbits around a target point.
 #[derive(Clone, Debug, PartialEq)]
 pub struct OrbitCamera {
@@ -240,6 +245,48 @@ impl OrbitCamera {
             }
         }
         (t0 < t1).then(|| (a + (b - a) * t0, a + (b - a) * t1))
+    }
+
+    /// The part of segment `a`–`b` the camera can see: [`Self::clip_to_depth`],
+    /// then cut at the sides of the view, [`VIEW_CLIP_MARGIN`] times its
+    /// half width and half height from the centre, or `None` when none of
+    /// it is there. A segment cut in depth alone can end just in front of
+    /// the eye and far to the side, hundreds of view widths off screen: a
+    /// rasteriser works in fixed point over a limited range around the
+    /// view, and such a line comes out missing or as blocks.
+    pub fn clip_to_view(&self, a: DVec3, b: DVec3) -> Option<(DVec3, DVec3)> {
+        let (a, b) = self.clip_to_depth(a, b)?;
+        let m = self.projection_matrix() * self.view_matrix();
+        let (ca, cb) = (m * a.extend(1.0), m * b.extend(1.0));
+        // Each side is a plane in clip space, and its signed distance is
+        // linear along the segment.
+        let side = |c: DVec4, x: f64| VIEW_CLIP_MARGIN * c.w - x;
+        let (mut t0, mut t1) = (0.0f64, 1.0f64);
+        for (da, db) in [
+            (side(ca, ca.x), side(cb, cb.x)),
+            (side(ca, -ca.x), side(cb, -cb.x)),
+            (side(ca, ca.y), side(cb, cb.y)),
+            (side(ca, -ca.y), side(cb, -cb.y)),
+        ] {
+            if da < 0.0 && db < 0.0 {
+                return None;
+            }
+            if da < 0.0 {
+                t0 = t0.max(da / (da - db));
+            } else if db < 0.0 {
+                t1 = t1.min(da / (da - db));
+            }
+        }
+        let at = |t: f64| {
+            if t <= 0.0 {
+                a
+            } else if t >= 1.0 {
+                b
+            } else {
+                a + (b - a) * t
+            }
+        };
+        (t0 < t1).then(|| (at(t0), at(t1)))
     }
 
     // ---- Navigation ---------------------------------------------------------
