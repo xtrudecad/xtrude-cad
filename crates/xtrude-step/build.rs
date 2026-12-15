@@ -48,6 +48,10 @@ mod occt {
         "TKernel",
     ];
 
+    /// Windows system libraries that OpenCascade's static toolkits need
+    /// (from their `EXTERNLIB` lists).
+    const WINDOWS_LIBS: &[&str] = &["user32", "advapi32", "gdi32"];
+
     /// The OpenCascade installation to build against: `XTRUDE_OCCT_DIR`
     /// when set, else one built from `occt-sys`' sources.
     fn occt_root() -> PathBuf {
@@ -73,13 +77,23 @@ mod occt {
             "cargo:rustc-link-search=native={}",
             root.join("lib").display()
         );
-        cxx_build::bridge("src/occt.rs")
-            .file("src/reader.cpp")
+        let mut cpp = cxx_build::bridge("src/occt.rs");
+        cpp.file("src/reader.cpp")
             .std("c++17")
-            .include(root.join("include"))
-            .compile("xtrude-step-reader");
+            .include(root.join("include"));
+        if std::env::var("CARGO_CFG_TARGET_ENV").as_deref() == Ok("msvc") {
+            // `reader.cpp` catches `Standard_Failure` and converts it to
+            // `std::runtime_error` for cxx; MSVC needs `/EHsc` for C++ exceptions.
+            cpp.flag("/EHsc");
+        }
+        cpp.compile("xtrude-step-reader");
         for lib in LIBS {
             println!("cargo:rustc-link-lib=static={lib}");
+        }
+        if std::env::var("CARGO_CFG_TARGET_OS").as_deref() == Ok("windows") {
+            for lib in WINDOWS_LIBS {
+                println!("cargo:rustc-link-lib={lib}");
+            }
         }
         for f in ["src/occt.rs", "src/reader.cpp", "src/reader.hpp"] {
             println!("cargo:rerun-if-changed={f}");
