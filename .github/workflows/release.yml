@@ -128,9 +128,17 @@ jobs:
     with:
       release-tag: ${{ github.ref_name }}
 
+  # The Windows portable zip and per-user installer, built and tested
+  # from scratch as in windows.yml.
+  windows:
+    needs: verify
+    uses: ./.github/workflows/windows.yml
+    with:
+      release-tag: ${{ github.ref_name }}
+
   # The draft release: every file, its checksum and a build attestation.
   release:
-    needs: [checks, tarball, deb, flatpak]
+    needs: [checks, tarball, deb, flatpak, windows]
     runs-on: ubuntu-24.04
     permissions:
       contents: write
