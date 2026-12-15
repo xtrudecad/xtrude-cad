@@ -13,6 +13,10 @@ on:
         description: Build and lint the Flatpak bundle too (up to 70 minutes)
         type: boolean
         default: true
+      windows-package:
+        description: Build and test the Windows zip and installer too
+        type: boolean
+        default: true
 
 permissions:
   contents: read
@@ -177,6 +181,44 @@ jobs:
     needs: flatpak-changes
     if: needs.flatpak-changes.outputs.build == 'true'
     uses: ./.github/workflows/flatpak.yml
+
+  # The Windows zip and installer (windows.yml), built and tested only
+  # when the Windows packaging or workflow changed since the base of the
+  # pull request or the previous push, and on workflow_dispatch unless
+  # its `windows-package` input is off.
+  windows-package-changes:
+    runs-on: ubuntu-24.04
+    outputs:
+      build: ${{ steps.changed.outputs.build }}
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+          fetch-depth: 0
+      - name: Look for changes to the Windows packaging
+        id: changed
+        env:
+          EVENT: ${{ github.event_name }}
+          BASE: ${{ github.event.pull_request.base.sha || github.event.before }}
+          WINDOWS_INPUT: ${{ inputs.windows-package }}
+        run: |
+          if [ "$EVENT" = workflow_dispatch ]; then
+              build="$WINDOWS_INPUT"
+          elif [ -z "$BASE" ] || ! git cat-file -e "$BASE^{commit}" 2>/dev/null; then
+              build=false
+          elif git diff --name-only "$BASE" HEAD -- packaging/windows \
+              scripts/release/build_windows.sh \
+              .github/workflows/windows.yml | grep -q .; then
+              build=true
+          else
+              build=false
+          fi
+          echo "build=$build" | tee -a "$GITHUB_OUTPUT"
+
+  windows-package:
+    needs: windows-package-changes
+    if: needs.windows-package-changes.outputs.build == 'true'
+    uses: ./.github/workflows/windows.yml
 
   # The STEP helper with OpenCascade, which `checks` does not build, and
   # the STEP tests that need it (the import and xtrude-convert): here they
