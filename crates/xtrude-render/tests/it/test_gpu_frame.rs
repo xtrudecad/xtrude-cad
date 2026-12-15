@@ -40,7 +40,7 @@ fn test_a_frame_draws_front_and_back_colours_offscreen() {
     let blue = [0.0, 0.0, 1.0, 1.0];
     let mut frame = FrameData {
         size: [64, 64],
-        background: [0.5, 0.5, 0.5],
+        background: [0.4, 0.4, 0.4],
         origin: DVec3::ZERO,
         view_proj: DMat4::IDENTITY,
         scene_faces: Cached {
@@ -53,7 +53,7 @@ fn test_a_frame_draws_front_and_back_colours_offscreen() {
     r.render(&device, &queue, &frame);
     let px = r.read_pixels(&device, &queue).unwrap();
     assert_eq!(pixel(&px, 32, 34), [255, 0, 0, 255]); // the front, counter-clockwise
-    assert_eq!(pixel(&px, 2, 2), [128, 128, 128, 255]); // the background
+    assert_eq!(pixel(&px, 2, 2), [102, 102, 102, 255]); // the background
                                                         // Seen from behind (mirrored view): the back colour.
     frame.view_proj = DMat4::from_scale(DVec3::new(-1.0, 1.0, 1.0));
     r.render(&device, &queue, &frame);
