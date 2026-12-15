@@ -53,15 +53,15 @@
   <screenshots>
     <screenshot type="default">
       <caption>Pulling the face of a bracket, with through holes and a dimension</caption>
-      <image>https://raw.githubusercontent.com/xtrudecad/xtrude-cad/v0.1.0/packaging/screenshots/bracket-push-pull.png</image>
+      <image>https://raw.githubusercontent.com/xtrudecad/xtrude-cad/v0.1.1/packaging/screenshots/bracket-push-pull.png</image>
     </screenshot>
     <screenshot>
       <caption>A hexapod robot assembly, its nested groups and components in the model tree</caption>
-      <image>https://raw.githubusercontent.com/xtrudecad/xtrude-cad/v0.1.0/packaging/screenshots/assembly-model-tree.png</image>
+      <image>https://raw.githubusercontent.com/xtrudecad/xtrude-cad/v0.1.1/packaging/screenshots/assembly-model-tree.png</image>
     </screenshot>
     <screenshot>
       <caption>A servo in an exploded view, with the size of each part</caption>
-      <image>https://raw.githubusercontent.com/xtrudecad/xtrude-cad/v0.1.0/packaging/screenshots/servo-exploded-parts.png</image>
+      <image>https://raw.githubusercontent.com/xtrudecad/xtrude-cad/v0.1.1/packaging/screenshots/servo-exploded-parts.png</image>
     </screenshot>
   </screenshots>
 
@@ -73,6 +73,24 @@
   <content_rating type="oars-1.1"/>
 
   <releases>
+    <release version="0.1.1" date="2026-12-15" type="stable">
+      <description>
+        <p>A maintenance release: fixes, and safer handling of damaged files.</p>
+        <ul>
+          <li>The red, green and blue axes are drawn whole: the solid half of an axis that runs toward the viewer could be missing or drawn as blocks.</li>
+          <li>An STL or an OBJ file given on the command line opens, and so does one double-clicked in the file manager.</li>
+          <li>STL import: a binary file whose header starts with <code>solid</code> and that has trailing bytes is read as binary; an ASCII file with a byte-order mark or leading blank space is read.</li>
+          <li>OBJ: export and import use less memory on large models; the unit suggested at import is right for flat parts and for tab-indented files; a file with non-finite coordinates or colours is refused.</li>
+          <li><code>.skp</code> import reads more files, older ones included, and is more robust on damaged ones.</li>
+          <li>STEP import opens files whose name starts with a dash.</li>
+          <li>3D Text places glyphs that the font shifts vertically, such as stacked accents.</li>
+          <li>Saving writes the document to disk before it replaces the previous file, so a power cut does not leave a truncated document.</li>
+          <li>A document or archive that would expand to an unreasonable size is refused instead of filling the memory.</li>
+          <li>Lua extensions: the time and memory limits also hold inside pattern matching and <code>pcall</code>, and an extension cannot load files through a link out of its folder.</li>
+          <li>Dependencies with published security advisories are updated.</li>
+        </ul>
+      </description>
+    </release>
     <release version="0.1.0" date="2026-10-19" type="stable">
       <description>
         <p>The first release of Xtrude CAD.</p>
