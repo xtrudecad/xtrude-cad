@@ -113,6 +113,76 @@ jobs:
           path: ${{ env.TARBALL }}
           if-no-files-found: error
 
+  # The Debian package, built on the Debian release it is for
+  # (build_deb.sh says why), then checked with lintian and installed
+  # with apt in the same container, which resolves its dependencies.
+  deb:
+    needs: verify
+    runs-on: ubuntu-24.04
+    container: debian:13
+    # bash, not the container's sh: the tests below need it.
+    defaults:
+      run:
+        shell: bash
+    env:
+      CARGO_HOME: /opt/cargo
+      RUSTUP_HOME: /opt/rustup
+      DEBIAN_FRONTEND: noninteractive
+    steps:
+      # git before the checkout, so it clones (build_deb.sh dates the
+      # package's files by the last commit) instead of downloading a
+      # snapshot.
+      - name: Install the build tools
+        run: |
+          apt-get update -q
+          apt-get install -y -q --no-install-recommends build-essential \
+              cmake perl git curl ca-certificates dpkg-dev lintian
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - name: Install rustup
+        run: |
+          curl -sSf https://sh.rustup.rs | sh -s -- -y --profile minimal \
+              --default-toolchain none --no-modify-path
+          echo "$CARGO_HOME/bin" >>"$GITHUB_PATH"
+      # rustup installs the toolchain that rust-toolchain.toml pins.
+      - name: Install the pinned toolchain
+        run: rustup toolchain install
+      - name: Build the package
+        run: |
+          deb="$(scripts/release/build_deb.sh dist | tail -n1)"
+          echo "DEB=$deb" >>"$GITHUB_ENV"
+          dpkg-deb --info "$deb"
+          dpkg-deb --contents "$deb"
+      # Errors fail the job; the warnings and notes are shown (the
+      # programs have no manual page, and Rust code does not use the
+      # fortified libc functions).
+      - name: Lint the package
+        run: lintian --allow-root --fail-on error --display-info "$DEB"
+      # The runner has no display: `--version` prints and exits before
+      # any window would open. The helper reads a STEP file, which only
+      # one built with OpenCascade does.
+      - name: Install, smoke test and remove the package
+        run: |
+          apt-get install -y -q --no-install-recommends "./$DEB"
+          version="$(xtrude --version)"
+          echo "$version"
+          expected="Xtrude CAD ${GITHUB_REF_NAME#v}"
+          if [[ "$version" != "$expected" ]]; then
+              echo "error: expected '$expected'" >&2
+              exit 1
+          fi
+          xtrude-step tests/data/step/cube.step >/dev/null
+          apt-get remove -y -q xtrude-cad
+          for bin in xtrude xtrude-step; do
+              [[ ! -e "/usr/bin/$bin" ]] || { echo "error: $bin left after the removal" >&2; exit 1; }
+          done
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: deb
+          path: ${{ env.DEB }}
+          if-no-files-found: error
+
   # The Flatpak bundle, built and linted as in flatpak.yml; a final
   # release must pass Flathub's lint with its screenshots.
   flatpak:
@@ -123,7 +193,7 @@ jobs:
 
   # The draft release: every file, its checksum and a build attestation.
   release:
-    needs: [checks, tarball, flatpak]
+    needs: [checks, tarball, deb, flatpak]
     runs-on: ubuntu-24.04
     permissions:
       contents: write

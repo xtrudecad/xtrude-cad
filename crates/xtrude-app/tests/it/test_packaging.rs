@@ -332,6 +332,36 @@ fn the_flatpak_workflow_builds_the_manifest_on_its_runtime_branch() {
 }
 
 #[test]
+fn the_release_workflow_builds_the_debian_package_on_its_debian_release() {
+    let root = Path::new(env!("CARGO_MANIFEST_DIR")).join("../..");
+    let script =
+        std::fs::read_to_string(root.join("scripts/release/build_deb.sh")).expect("build_deb.sh");
+    let release = script
+        .lines()
+        .find_map(|l| l.strip_prefix("DEBIAN_RELEASE="))
+        .expect("DEBIAN_RELEASE in build_deb.sh");
+    let workflow = std::fs::read_to_string(root.join(".github/workflows/release.yml"))
+        .expect("the release workflow");
+    // The package's dependencies carry the versions of the system that
+    // built it, so the job's container is the release the script names.
+    let job = workflow
+        .split("\n  deb:\n")
+        .nth(1)
+        .and_then(|rest| rest.split("\n\n").next())
+        .expect("the deb job");
+    assert!(job.contains(&format!("    container: debian:{release}\n")));
+    assert!(job.contains("scripts/release/build_deb.sh dist"));
+    // The draft release waits for the package and attaches it.
+    assert!(job.contains("          name: deb\n"));
+    assert!(workflow.contains("    needs: [checks, tarball, deb, flatpak]\n"));
+    // The control file's template is the package this project names.
+    let control =
+        std::fs::read_to_string(root.join("packaging/debian/control.in")).expect("control.in");
+    assert!(control.contains("\nPackage: xtrude-cad\n"));
+    assert!(control.contains("\nHomepage: https://xtrudecad.org\n"));
+}
+
+#[test]
 fn the_release_workflow_attests_except_in_a_private_repository() {
     let path = Path::new(env!("CARGO_MANIFEST_DIR")).join("../../.github/workflows/release.yml");
     let workflow = std::fs::read_to_string(path).expect("the release workflow");
