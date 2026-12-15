@@ -1,7 +1,7 @@
 // SPDX-License-Identifier: GPL-3.0-or-later
 // SPDX-FileCopyrightText: 2026 The Xtrude CAD Authors (see AUTHORS)
 //! Application settings: a flat key → JSON value store saved as one JSON
-//! file under `$XDG_CONFIG_HOME/xtrude/settings.json`.
+//! file (`settings.json`) under [`config_dir`].
 //!
 //! Every setting the app uses is declared once in [`keys`], with its type
 //! and default, and read and written through [`read`], [`stored`],
@@ -28,12 +28,25 @@ thread_local! {
     static STORE: RefCell<Store> = RefCell::new(Store::default());
 }
 
-/// The app's configuration folder: `$XDG_CONFIG_HOME/xtrude`, else
-/// `~/.config/xtrude`. It holds the settings file and the extensions.
+/// The app's configuration folder: `$XDG_CONFIG_HOME/xtrude` when set;
+/// otherwise `%APPDATA%\xtrude` on Windows and `~/.config/xtrude` on Unix.
+/// `HOME` is ignored on Windows (Git Bash sets it). Holds the settings
+/// file and the extensions.
 pub fn config_dir() -> Option<PathBuf> {
     let base = std::env::var_os("XDG_CONFIG_HOME")
         .map(PathBuf::from)
-        .or_else(|| std::env::var_os("HOME").map(|h| PathBuf::from(h).join(".config")))?;
+        .or_else(|| {
+            #[cfg(windows)]
+            {
+                std::env::var_os("APPDATA")
+                    .filter(|v| !v.is_empty())
+                    .map(PathBuf::from)
+            }
+            #[cfg(not(windows))]
+            {
+                std::env::var_os("HOME").map(|h| PathBuf::from(h).join(".config"))
+            }
+        })?;
     Some(base.join("xtrude"))
 }
 
