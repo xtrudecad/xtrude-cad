@@ -217,6 +217,8 @@ impl PrefsPage {
                     fields: &[F::Msaa],
                     note: None,
                 },
+                // Wayland / X11 choice does not apply on Windows.
+                #[cfg(not(windows))]
                 PrefsGroup {
                     title: "System",
                     fields: &[F::Platform],

@@ -191,7 +191,8 @@ fn test_every_field_on_exactly_one_page() {
             .flat_map(|page| page.groups())
             .map(|g| g.fields.iter().filter(|f| **f == field).count())
             .sum();
-        assert_eq!(shown, 1, "{field:?} is shown {shown} times");
+        let expected = usize::from(!(cfg!(windows) && field == PrefsField::Platform));
+        assert_eq!(shown, expected, "{field:?} is shown {shown} times");
     }
 }
 
@@ -202,10 +203,25 @@ fn test_graphics_server_on_display_and_mouse_on_navigation() {
             .into_iter()
             .find(|page| page.groups().iter().any(|g| g.fields.contains(&field)))
     };
-    assert_eq!(page_of(PrefsField::Platform), Some(PrefsPage::Display));
+    let expected_platform = (!cfg!(windows)).then_some(PrefsPage::Display);
+    assert_eq!(page_of(PrefsField::Platform), expected_platform);
     assert_eq!(page_of(PrefsField::Msaa), Some(PrefsPage::Display));
     assert_eq!(page_of(PrefsField::NavStyle), Some(PrefsPage::Navigation));
     assert_eq!(page_of(PrefsField::Theme), Some(PrefsPage::General));
     assert_eq!(page_of(PrefsField::ObjUnit), Some(PrefsPage::Import));
     assert_eq!(page_of(PrefsField::LengthUnit), Some(PrefsPage::Units));
+}
+
+#[test]
+fn test_display_page_system_group_matches_platform() {
+    let titles: Vec<&str> = PrefsPage::Display
+        .groups()
+        .iter()
+        .map(|g| g.title)
+        .collect();
+    if cfg!(windows) {
+        assert_eq!(titles, ["Rendering"]);
+    } else {
+        assert_eq!(titles, ["Rendering", "System"]);
+    }
 }
