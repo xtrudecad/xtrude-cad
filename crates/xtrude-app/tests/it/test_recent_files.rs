@@ -6,7 +6,7 @@
 use crate::common;
 
 use common::{window, TmpDir};
-use xtrude_app::window::files::{recent_menu, recent_paths, remember_recent};
+use xtrude_app::window::files::{recent_menu, recent_paths, remember_recent, strip_verbatim_drive};
 
 const RECENT_MAX: usize = 10;
 
@@ -21,7 +21,10 @@ fn test_recent_list_is_ordered_deduplicated_and_capped() {
         remember_recent(&p);
         docs.push(p);
     }
-    let canon = |p: &std::path::Path| p.canonicalize().unwrap().to_string_lossy().into_owned();
+    let canon = |p: &std::path::Path| {
+        let s = p.canonicalize().unwrap().to_string_lossy().into_owned();
+        strip_verbatim_drive(&s).to_owned()
+    };
     let recent = recent_paths();
     assert_eq!(recent.len(), RECENT_MAX);
     assert_eq!(recent[0], canon(&docs[11])); // newest first
