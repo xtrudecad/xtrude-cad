@@ -340,25 +340,70 @@ fn the_release_workflow_builds_the_debian_package_on_its_debian_release() {
         .lines()
         .find_map(|l| l.strip_prefix("DEBIAN_RELEASE="))
         .expect("DEBIAN_RELEASE in build_deb.sh");
-    let workflow = std::fs::read_to_string(root.join(".github/workflows/release.yml"))
-        .expect("the release workflow");
+    let read = |name: &str| {
+        std::fs::read_to_string(root.join(".github/workflows").join(name)).expect(name)
+    };
     // The package's dependencies carry the versions of the system that
     // built it, so the job's container is the release the script names.
+    let deb = read("deb.yml");
+    assert!(deb.contains(&format!("    container: debian:{release}\n")));
+    assert!(deb.contains("scripts/release/build_deb.sh dist"));
+    assert!(deb.contains("          name: deb\n"));
+    // The draft release waits for the package and attaches it.
+    let workflow = read("release.yml");
     let job = workflow
         .split("\n  deb:\n")
         .nth(1)
         .and_then(|rest| rest.split("\n\n").next())
         .expect("the deb job");
-    assert!(job.contains(&format!("    container: debian:{release}\n")));
-    assert!(job.contains("scripts/release/build_deb.sh dist"));
-    // The draft release waits for the package and attaches it.
-    assert!(job.contains("          name: deb\n"));
+    assert!(job.contains("    uses: ./.github/workflows/deb.yml\n"));
+    assert!(job.contains("      release-tag: ${{ github.ref_name }}"));
+    assert!(
+        !job.contains("source-ref"),
+        "a release builds its own commit"
+    );
     assert!(workflow.contains("    needs: [checks, tarball, deb, flatpak]\n"));
     // The control file's template is the package this project names.
     let control =
         std::fs::read_to_string(root.join("packaging/debian/control.in")).expect("control.in");
     assert!(control.contains("\nPackage: xtrude-cad\n"));
     assert!(control.contains("\nHomepage: https://xtrudecad.org\n"));
+}
+
+#[test]
+fn a_package_is_added_to_an_existing_release_only_by_hand() {
+    let path = Path::new(env!("CARGO_MANIFEST_DIR"))
+        .join("../../.github/workflows/deb-existing-release.yml");
+    let workflow = std::fs::read_to_string(path).expect("deb-existing-release.yml");
+    // Run by hand only, with the tag: it writes to a published release.
+    let on = workflow
+        .split("\non:\n")
+        .nth(1)
+        .and_then(|rest| rest.split("\n\n").next())
+        .expect("the triggers");
+    let triggers: Vec<&str> = on
+        .lines()
+        .filter(|l| l.starts_with("  ") && !l.starts_with("   "))
+        .collect();
+    assert_eq!(triggers, ["  workflow_dispatch:"]);
+    // It builds the tag's source, and only the job that attaches the
+    // files may write.
+    assert!(workflow.contains("      source-ref: refs/tags/${{ inputs.tag }}\n"));
+    assert!(workflow.contains("\npermissions:\n  contents: read\n"));
+    assert_eq!(workflow.matches("contents: write").count(), 1);
+    // A published file is never replaced: the package goes up without
+    // --clobber, before the checksums.
+    let upload = workflow
+        .split("      - ")
+        .find(|step| step.starts_with("name: Attach the package and the checksums\n"))
+        .expect("the upload step");
+    let lines: Vec<&str> = upload
+        .lines()
+        .filter(|l| l.contains("gh release upload"))
+        .collect();
+    assert_eq!(lines.len(), 2);
+    assert!(lines[0].ends_with("assets/*.deb"));
+    assert!(lines[1].ends_with("assets/SHA256SUMS --clobber"));
 }
 
 #[test]

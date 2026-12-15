@@ -71,7 +71,7 @@ before anything is built.
   packed binary's `--version`, and installs and uninstalls the tarball
   in a temporary prefix with its `install.sh` (`scripts/check.sh`
   already tests the glibc check and `install.sh` on every push);
-- **deb**: builds `xtrude-cad-X.Y.Z-debian13-amd64.deb` in a
+- **deb** (`deb.yml`): builds `xtrude-cad-X.Y.Z-debian13-amd64.deb` in a
   `debian:13` container (see [Debian package](#debian-package)), lints
   it with `lintian`, installs it with `apt`, runs the installed
   `xtrude --version` and the STEP helper on a test file, and removes
@@ -241,6 +241,25 @@ podman run --rm -v "$PWD":/src:z -w /src \
 ```
 
 The package lands in `target/release-dist/`.
+
+### Adding the package to an older release
+
+A release made before the package existed (0.1.1 and older) gets it
+from the workflow `deb-existing-release`, run by hand: Actions →
+deb-existing-release → Run workflow, on `main`, with the release's tag,
+or
+
+```bash
+gh workflow run deb-existing-release.yml --ref main -f tag=vX.Y.Z
+```
+
+It builds the tag's source with `main`'s packaging scripts (`deb.yml`,
+the job a release runs, given the tag as its source), attests the
+package, attaches it to the release, and adds its line to the release's
+`SHA256SUMS` (`scripts/release/add_checksum.sh`), which it attests and
+replaces. The tag does not move, and the release's other files and
+notes stay as they are. It refuses a release that already has a `.deb`:
+a published file is never replaced.
 
 ## Flatpak
 
