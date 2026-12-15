@@ -97,10 +97,40 @@ the tarball there.
 
 Flathub: not published yet.
 
+### Windows
+
+Windows 10 and 11, 64-bit (starting from the next release). Each release
+on the [releases page](https://github.com/xtrudecad/xtrude-cad/releases)
+has two downloads, both with the STEP helper included:
+
+- **Installer:** `xtrude-cad-X.Y.Z-x86_64-windows-setup.exe`. Installs
+  for your user without administrator rights, adds a Start menu entry,
+  and associates `.xtrude` files with Xtrude CAD.
+- **Portable zip:** `xtrude-cad-X.Y.Z-x86_64-windows.zip`. The same
+  files; unpack it and run `xtrude.exe` from any folder.
+
+The Windows files are not code-signed yet, so Windows Defender
+SmartScreen warns *"Windows protected your PC"* when you run the
+installer or `xtrude.exe` for the first time. Click **More info**, then
+**Run anyway**. Before running a download, check it against `SHA256SUMS`
+in PowerShell (and optionally its build attestation):
+
+```powershell
+Get-FileHash xtrude-cad-X.Y.Z-x86_64-windows-setup.exe -Algorithm SHA256
+# compare the hash with the matching line in SHA256SUMS
+
+# optional: check that GitHub Actions built it from this repository
+gh attestation verify xtrude-cad-X.Y.Z-x86_64-windows-setup.exe --repo xtrudecad/xtrude-cad
+```
+
 ## Build and run
 
 Requires a Rust toolchain (1.85 or newer) and a GPU driver with Vulkan,
-Metal, DX12 or OpenGL ES 3 support. Linux is the primary target.
+Metal, DX12 or OpenGL ES 3 support. Linux and 64-bit Windows are
+supported.
+
+On Windows, install Visual Studio 2022 Build Tools with the **Desktop
+development with C++** workload, CMake, Git and rustup.
 
 ```bash
 cargo run --release -p xtrude-app                 # launch

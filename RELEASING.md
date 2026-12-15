@@ -78,6 +78,12 @@ before anything is built.
   it;
 - **flatpak**: builds `xtrude-cad-X.Y.Z-x86_64.flatpak` and lints it
   with Flathub's linter (see [Flatpak](#flatpak));
+- **windows** (`windows.yml`): builds
+  `xtrude-cad-X.Y.Z-x86_64-windows.zip` and
+  `xtrude-cad-X.Y.Z-x86_64-windows-setup.exe` on `windows-2022` from
+  scratch (no caches), smoke-tests the unpacked zip and STEP helper, and
+  runs a silent install and uninstall with registry checks (see
+  [Windows](#windows));
 - **release**: writes `SHA256SUMS`, attests every file's build
   provenance, and creates the draft release `Xtrude CAD X.Y.Z` with the
   files attached; a tag with a pre-release part (`vX.Y.Z-rc.N`) makes
@@ -101,8 +107,8 @@ git push origin vX.Y.Z
 On the releases page, open the draft and check:
 
 - the notes (edit them here if needed; the metainfo keeps the original);
-- the files: the tarball, the `.deb` package, the `.flatpak` bundle
-  and `SHA256SUMS`;
+- the files: the tarball, the `.deb` package, the `.flatpak` bundle, the
+  Windows zip and installer, and `SHA256SUMS`;
 - optionally, download the tarball and try it (`./install.sh`, then
   `./install.sh --uninstall`).
 
@@ -260,6 +266,47 @@ package, attaches it to the release, and adds its line to the release's
 replaces. The tag does not move, and the release's other files and
 notes stay as they are. It refuses a release that already has a `.deb`:
 a published file is never replaced.
+
+## Windows
+
+`scripts/release/build_windows.sh` builds two 64-bit Windows files
+(starting from the next release):
+
+- `xtrude-cad-X.Y.Z-x86_64-windows.zip`: a portable archive with one top
+  folder holding `xtrude.exe`, `xtrude-step.exe`, the Visual C++ runtime
+  DLLs (`msvcp140.dll`, `vcruntime140.dll`, `vcruntime140_1.dll`),
+  `LICENSE`, `README.md` and `AUTHORS`;
+- `xtrude-cad-X.Y.Z-x86_64-windows-setup.exe`: a per-user Inno Setup 6
+  installer (`packaging/windows/xtrude-cad.iss`, no administrator
+  rights) with a Start menu shortcut and a `.xtrude` association under
+  `HKCU`.
+
+The script discovers the runtime DLLs with `dumpbin /dependents` and
+fails if either binary depends on a DLL that is neither shipped nor part
+of Windows 10/11.
+
+- **Unsigned.** The Windows binaries and installer are not code-signed
+  yet; SmartScreen warns on first run. Both files are covered by
+  `SHA256SUMS` and GitHub build attestations.
+- **Building locally.** On Windows with Visual Studio 2022 Build Tools
+  (C++ workload), CMake, Git, rustup and Inno Setup 6, run from Git
+  Bash:
+
+  ```bash
+  scripts/release/build_windows.sh
+  ```
+
+  Both files land in `target/release-dist/`.
+- **Manual check of the draft.** On a Windows 10/11 machine, install
+  from the draft's `-setup.exe` without administrator rights, start
+  Xtrude CAD from the Start menu (no console window), draw and
+  push/pull, save a `.xtrude` file and reopen it by double-clicking,
+  import a STEP file, then uninstall and verify that `%APPDATA%\xtrude`
+  is left untouched.
+- **Known CI issue (`clipper2-populate`).** A Windows build can fail in
+  `manifold-csg-sys` with `MSB8066 ... clipper2-populate` when GitHub's
+  download of Clipper2 fails once: MSBuild counts the error even though
+  the download is retried and succeeds. Re-running the job resolves it.
 
 ## Flatpak
 
