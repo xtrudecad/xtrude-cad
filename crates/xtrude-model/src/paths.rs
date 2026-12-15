@@ -5,13 +5,24 @@
 use std::path::PathBuf;
 
 /// A writable folder for the black-box logs (crash / failed commands):
-/// `$XDG_STATE_HOME/xtrude` or `~/.local/state/xtrude`; the temp dir as
-/// the last resort.
+/// `$XDG_STATE_HOME/xtrude` when set; otherwise `%LOCALAPPDATA%\xtrude`
+/// on Windows and `~/.local/state/xtrude` on Unix (`HOME` is ignored on
+/// Windows); the temp dir as the last resort.
 pub fn user_log_dir() -> Option<PathBuf> {
-    let home = std::env::var_os("HOME").map(PathBuf::from);
     let state = std::env::var_os("XDG_STATE_HOME")
         .map(PathBuf::from)
-        .or_else(|| home.map(|h| h.join(".local").join("state")));
+        .or_else(|| {
+            #[cfg(windows)]
+            {
+                std::env::var_os("LOCALAPPDATA")
+                    .filter(|v| !v.is_empty())
+                    .map(PathBuf::from)
+            }
+            #[cfg(not(windows))]
+            {
+                std::env::var_os("HOME").map(|h| PathBuf::from(h).join(".local").join("state"))
+            }
+        });
     let mut candidates = Vec::new();
     if let Some(s) = state {
         candidates.push(s.join("xtrude"));
