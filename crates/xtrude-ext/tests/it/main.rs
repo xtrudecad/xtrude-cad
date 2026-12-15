@@ -11,5 +11,6 @@ mod test_errors;
 mod test_examples;
 mod test_limits;
 mod test_params;
+mod test_patterns;
 mod test_require;
 mod test_sandbox;

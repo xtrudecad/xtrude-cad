@@ -65,10 +65,10 @@ impl Drop for FrameGuard<'_> {
     }
 }
 
-/// The limits' per-run state, shared with the instruction hook and the
-/// `pcall`/`xpcall` wrappers.
+/// The limits' per-run state, shared with the instruction hook, the
+/// pattern matcher and the `pcall`/`xpcall` wrappers.
 #[derive(Default)]
-struct Watch {
+pub(crate) struct Watch {
     /// When the current run must stop; `None` between runs.
     deadline: Cell<Option<Instant>>,
     /// The current run went over its time limit.
@@ -80,6 +80,21 @@ struct Watch {
 }
 
 impl Watch {
+    /// Fails the run with the time-limit error when its deadline has passed.
+    pub(crate) fn check_deadline(&self, time: Duration) -> mlua::Result<()> {
+        match self.deadline.get() {
+            Some(deadline) if Instant::now() > deadline => {
+                self.timed_out.set(true);
+                Err(mlua::Error::RuntimeError(time_limit_message(time)))
+            }
+            _ => Ok(()),
+        }
+    }
+
+    pub(crate) fn mark_out_of_memory(&self) {
+        self.out_of_memory.set(true);
+    }
+
     fn run_protected(
         &self,
         time: Duration,
@@ -142,6 +157,7 @@ impl Runtime {
         rt.sandbox_globals().map_err(setup_error)?;
         rt.install_time_limit().map_err(setup_error)?;
         rt.install_protected_calls().map_err(setup_error)?;
+        crate::pattern::install(&rt.lua, Rc::clone(&rt.watch), limits).map_err(setup_error)?;
         crate::api::install(&rt.lua).map_err(setup_error)?;
         rt.lua
             .set_memory_limit(limits.memory)
@@ -261,12 +277,9 @@ impl Runtime {
         let time = self.limits.time;
         self.lua.set_global_hook(
             HookTriggers::new().every_nth_instruction(CHECK_EVERY),
-            move |_, _| match watch.deadline.get() {
-                Some(deadline) if Instant::now() > deadline => {
-                    watch.timed_out.set(true);
-                    Err(mlua::Error::RuntimeError(time_limit_message(time)))
-                }
-                _ => Ok(VmState::Continue),
+            move |_, _| {
+                watch.check_deadline(time)?;
+                Ok(VmState::Continue)
             },
         )
     }

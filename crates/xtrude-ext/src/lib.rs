@@ -14,6 +14,7 @@ pub mod command;
 pub mod error;
 pub mod extension;
 pub mod params;
+mod pattern;
 pub mod runtime;
 
 pub use command::ScriptCommand;
