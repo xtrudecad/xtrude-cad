@@ -16,11 +16,15 @@ use std::cell::RefCell;
 use std::path::{Path, PathBuf};
 use std::process::Command;
 use std::rc::Rc;
+#[cfg(unix)]
 use std::time::{Duration, Instant};
 
 use xtrude_app::window::{MainWindow, ScriptedDialogs};
+#[cfg(unix)]
 use xtrude_core::math::DMat4;
+#[cfg(unix)]
 use xtrude_core::DVec3;
+#[cfg(unix)]
 use xtrude_io::step::protocol::{encode, RawFace, RawInstance, RawPart, RawStep};
 
 type Shared = Rc<RefCell<ScriptedDialogs>>;
@@ -62,6 +66,7 @@ fn real_helper() -> Option<PathBuf> {
 }
 
 /// A 10 mm cube's faces, outward; the last `missing` left out.
+#[cfg(unix)]
 fn cube(missing: usize) -> Vec<RawFace> {
     let s = 0.01;
     let quads = [
@@ -84,6 +89,7 @@ fn cube(missing: usize) -> Vec<RawFace> {
 }
 
 /// One part, placed once at the top level.
+#[cfg(unix)]
 fn one_part(name: &str, faces: Vec<RawFace>, closed: bool) -> RawStep {
     RawStep {
         parts: vec![RawPart {
