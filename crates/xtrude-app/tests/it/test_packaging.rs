@@ -710,3 +710,122 @@ fn the_screenshot_urls_name_existing_files_at_the_release_tag() {
         );
     }
 }
+
+fn windows_iss() -> String {
+    let path = Path::new(env!("CARGO_MANIFEST_DIR")).join("../../packaging/windows/xtrude-cad.iss");
+    std::fs::read_to_string(path).expect("packaging/windows/xtrude-cad.iss")
+}
+
+/// Non-empty, non-comment lines belonging to `[section]` in an Inno Setup script.
+fn iss_section<'a>(iss: &'a str, section: &str) -> Vec<&'a str> {
+    let header = format!("[{section}]");
+    let mut in_section = false;
+    let mut lines = Vec::new();
+    for raw in iss.lines() {
+        let line = raw.trim();
+        if line.is_empty() || line.starts_with(';') {
+            continue;
+        }
+        if line.starts_with('[') && line.ends_with(']') {
+            in_section = line == header;
+            continue;
+        }
+        if in_section {
+            lines.push(line);
+        }
+    }
+    lines
+}
+
+#[test]
+fn the_windows_installer_installs_both_programs_per_user_with_dynamic_version() {
+    let iss = windows_iss();
+    let setup = iss_section(&iss, "Setup");
+    assert!(
+        setup.contains(&"PrivilegesRequired=lowest"),
+        "installer must be per-user"
+    );
+    assert!(setup.contains(&"AppName=Xtrude CAD"));
+    assert!(setup.contains(&"ArchitecturesAllowed=x64compatible"));
+    assert!(setup.contains(&"ArchitecturesInstallIn64BitMode=x64compatible"));
+    assert!(
+        setup.iter().any(|l| l.starts_with("AppId={{")),
+        "installer needs a fixed GUID AppId"
+    );
+    // The version comes from build_windows.sh, never hard-coded.
+    assert!(setup.contains(&"AppVersion={#AppVersion}"));
+    assert!(setup.contains(&"VersionInfoVersion={#AppNumericVersion}"));
+    for line in &setup {
+        if let Some(val) = line
+            .strip_prefix("AppVersion=")
+            .or_else(|| line.strip_prefix("VersionInfoVersion="))
+        {
+            assert!(
+                val.starts_with("{#") && val.ends_with('}'),
+                "version field must come from a preprocessor define: {line}"
+            );
+        }
+    }
+    assert!(
+        !iss.contains(VERSION),
+        "xtrude-cad.iss must not hard-code the workspace version {VERSION}"
+    );
+
+    let files = iss_section(&iss, "Files");
+    for exe in ["xtrude.exe", "xtrude-step.exe"] {
+        assert!(
+            files.iter().any(|l| l.contains(exe)),
+            "[Files] must install {exe}"
+        );
+    }
+}
+
+#[test]
+fn the_windows_installer_associates_xtrude_and_nothing_else() {
+    let iss = windows_iss();
+    assert!(
+        !iss.to_ascii_lowercase().contains(".skp"),
+        "installer must not mention .skp"
+    );
+
+    let registry = iss_section(&iss, "Registry");
+    assert!(!registry.is_empty(), "[Registry] must register .xtrude");
+    for line in &registry {
+        assert!(
+            line.starts_with("Root: HKCU;"),
+            "file association must be per-user under HKCU: {line}"
+        );
+        assert!(
+            line.contains("uninsdeletekey"),
+            "registry entry must be removed on uninstall: {line}"
+        );
+    }
+
+    let mut extensions: Vec<String> = Vec::new();
+    for line in &registry {
+        if let Some(rest) = line.split("Subkey: \"Software\\Classes\\.").nth(1) {
+            let ext = rest.split(['"', '\\']).next().expect("extension name");
+            extensions.push(ext.to_owned());
+        }
+    }
+    assert_eq!(
+        extensions,
+        [xtrude_io::document::EXTENSION],
+        "only .{} may be associated",
+        xtrude_io::document::EXTENSION
+    );
+    assert!(
+        registry
+            .iter()
+            .any(|l| l.contains("\\DefaultIcon\"") && l.contains("xtrude.exe")),
+        "ProgID must register the program icon"
+    );
+    assert!(
+        registry
+            .iter()
+            .any(|l| l.contains("\\shell\\open\\command\"")
+                && l.contains("xtrude.exe")
+                && l.contains("%1")),
+        "ProgID must register the open command with %1"
+    );
+}
