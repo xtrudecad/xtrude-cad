@@ -95,6 +95,12 @@ To try the app without touching your desktop settings, run it with
 `XDG_CONFIG_HOME` pointing to a scratch folder (VS Code's tasks do, and
 can start it on a headless Xvfb display).
 
+On Windows (64-bit), install Visual Studio 2022 Build Tools with the
+**Desktop development with C++** workload, CMake, Git and rustup. Run
+`cargo clippy --workspace --all-targets --locked -- -D warnings` and
+`cargo test --workspace --locked` (`scripts/check.sh` targets Linux).
+`XDG_CONFIG_HOME` overrides `%APPDATA%\xtrude` there too.
+
 ## Commits
 
 Make small commits that compile with tests green. The subject is
