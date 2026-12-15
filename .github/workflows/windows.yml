@@ -1,0 +1,169 @@
+# SPDX-License-Identifier: GPL-3.0-or-later
+# SPDX-FileCopyrightText: 2026 The Xtrude CAD Authors (see AUTHORS)
+# The Windows zip and per-user Inno Setup installer, written once:
+# `ci.yml` and the release workflow call it. It builds both files on
+# `windows-2022` with `scripts/release/build_windows.sh`, smoke-tests
+# the unpacked zip (including the STEP helper), tests a silent install
+# and uninstall with registry checks, and uploads both files as the
+# workflow artifact `windows`.
+name: windows
+
+on:
+  workflow_call:
+    inputs:
+      # The release tag (`vX.Y.Z`), or empty outside a release.
+      release-tag:
+        type: string
+        default: ''
+
+permissions:
+  contents: read
+
+jobs:
+  windows:
+    runs-on: windows-2022
+    defaults:
+      run:
+        shell: bash
+    env:
+      # occt-sys' CMake files predate CMake 4.
+      CMAKE_POLICY_VERSION_MINIMUM: "3.5"
+      # OpenCascade's installation, cached on its own (shared with step-helper-windows).
+      OCCT_CACHE: ${{ github.workspace }}/.occt-install
+      TAG: ${{ inputs.release-tag }}
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - name: Install the pinned toolchain
+        run: rustup toolchain install
+      # A release builds from scratch without caches.
+      - uses: Swatinem/rust-cache@6323deb102c322ba6fcbdcafc7e3dddab59af2b6 # v2.9.2
+        if: inputs.release-tag == ''
+        with:
+          key: windows-release
+      # Before the long build: the source is the version the tag names.
+      - name: Check the tag against the source's version
+        if: ${{ inputs.release-tag != '' }}
+        run: scripts/release/check_tag.sh "$TAG"
+      # Same cache key as `step-helper-windows` in ci.yml so both jobs
+      # share the compiled OpenCascade installation. Skipped for a release,
+      # which builds from scratch.
+      - name: Name the OpenCascade build
+        id: occt
+        if: inputs.release-tag == ''
+        run: |
+          occt_sys="$(grep -A1 '^name = "occt-sys"$' Cargo.lock | sed -nE 's/^version = "(.*)"/\1/p')"
+          vswhere="/c/Program Files (x86)/Microsoft Visual Studio/Installer/vswhere.exe"
+          vs="$("$vswhere" -latest -products '*' -requires Microsoft.VisualStudio.Component.VC.Tools.x86.x64 -property installationPath | tr -d '\r')"
+          msvc="$(tr -d '\r\n' < "$vs/VC/Auxiliary/Build/Microsoft.VCToolsVersion.default.txt")"
+          echo "key=occt-$occt_sys-msvc-$msvc-${{ hashFiles('crates/xtrude-step/build.rs') }}" | tee -a "$GITHUB_OUTPUT"
+      - uses: actions/cache/restore@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
+        id: occt-cache
+        if: inputs.release-tag == ''
+        with:
+          path: ${{ env.OCCT_CACHE }}
+          key: ${{ steps.occt.outputs.key }}
+      - name: Use the cached OpenCascade
+        if: inputs.release-tag == '' && steps.occt-cache.outputs.cache-hit == 'true'
+        run: echo "XTRUDE_OCCT_DIR=$OCCT_CACHE" >>"$GITHUB_ENV"
+      - name: Build the zip and installer
+        run: |
+          scripts/release/build_windows.sh dist
+          version="$(cargo metadata --no-deps --format-version 1 --locked |
+              sed -nE 's/.*"name":"xtrude-app","version":"([^"]+)".*/\1/p')"
+          name="xtrude-cad-$version-x86_64-windows"
+          {
+              echo "VERSION=$version"
+              echo "NAME=$name"
+              echo "ZIP=$GITHUB_WORKSPACE/dist/$name.zip"
+              echo "SETUP=$GITHUB_WORKSPACE/dist/$name-setup.exe"
+          } >>"$GITHUB_ENV"
+          ls -lh "dist/$name.zip" "dist/$name-setup.exe"
+      - name: Keep the OpenCascade build
+        if: inputs.release-tag == '' && steps.occt-cache.outputs.cache-hit != 'true'
+        run: |
+          mkdir -p "$OCCT_CACHE"
+          cp -a target/OCCT/lib target/OCCT/include "$OCCT_CACHE/"
+          du -sh "$OCCT_CACHE"
+      - uses: actions/cache/save@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
+        if: inputs.release-tag == '' && steps.occt-cache.outputs.cache-hit != 'true'
+        with:
+          path: ${{ env.OCCT_CACHE }}
+          key: ${{ steps.occt.outputs.key }}
+      - name: Smoke test the zip
+        run: |
+          unpack="$RUNNER_TEMP/zip-check"
+          rm -rf "$unpack"
+          mkdir -p "$unpack"
+          powershell.exe -NoProfile -NonInteractive -Command \
+              "\$ErrorActionPreference = 'Stop'; Expand-Archive -LiteralPath '$(cygpath -w "$ZIP")' -DestinationPath '$(cygpath -w "$unpack")' -Force"
+          dir="$unpack/$NAME"
+          for f in xtrude.exe xtrude-step.exe msvcp140.dll vcruntime140.dll vcruntime140_1.dll LICENSE README.md AUTHORS; do
+              [[ -f "$dir/$f" ]] || { echo "error: $f missing from zip" >&2; exit 1; }
+          done
+          got="$("$dir/xtrude.exe" --version | tr -d '\r')"
+          echo "$got"
+          expected="Xtrude CAD $VERSION"
+          if [[ "$got" != "$expected" ]]; then
+              echo "error: expected '$expected', got '$got'" >&2
+              exit 1
+          fi
+          "$dir/xtrude-step.exe" tests/data/step/cube.step >/dev/null
+          rm -rf "$unpack"
+      - name: Test silent install and uninstall
+        run: |
+          install_dir="$(cygpath -u "$LOCALAPPDATA")/Programs/Xtrude CAD"
+          shortcut="$(cygpath -u "$APPDATA")/Microsoft/Windows/Start Menu/Programs/Xtrude CAD.lnk"
+          MSYS_NO_PATHCONV=1 "$SETUP" /VERYSILENT /SUPPRESSMSGBOXES /NORESTART /SP-
+          for f in xtrude.exe xtrude-step.exe msvcp140.dll vcruntime140.dll vcruntime140_1.dll LICENSE README.md AUTHORS unins000.exe; do
+              [[ -f "$install_dir/$f" ]] || { echo "error: $f missing after install" >&2; exit 1; }
+          done
+          [[ -f "$shortcut" ]] || { echo "error: Start menu shortcut missing after install" >&2; exit 1; }
+          got="$("$install_dir/xtrude.exe" --version | tr -d '\r')"
+          echo "$got"
+          expected="Xtrude CAD $VERSION"
+          if [[ "$got" != "$expected" ]]; then
+              echo "error: expected '$expected', got '$got'" >&2
+              exit 1
+          fi
+          reg_ext="$(MSYS_NO_PATHCONV=1 reg.exe query 'HKCU\Software\Classes\.xtrude' /ve | tr -d '\r')"
+          echo "$reg_ext"
+          grep -q 'XtrudeCAD\.Document' <<<"$reg_ext"
+          reg_icon="$(MSYS_NO_PATHCONV=1 reg.exe query 'HKCU\Software\Classes\XtrudeCAD.Document\DefaultIcon' /ve | tr -d '\r')"
+          echo "$reg_icon"
+          grep -q 'xtrude\.exe,0' <<<"$reg_icon"
+          reg_cmd="$(MSYS_NO_PATHCONV=1 reg.exe query 'HKCU\Software\Classes\XtrudeCAD.Document\shell\open\command' /ve | tr -d '\r')"
+          echo "$reg_cmd"
+          grep -q 'xtrude\.exe' <<<"$reg_cmd"
+          grep -q '%1' <<<"$reg_cmd"
+          uninst_key='HKCU\Software\Microsoft\Windows\CurrentVersion\Uninstall\{8E3C6F2A-4D71-4B9E-9A52-1C8F3E6B0D47}_is1'
+          MSYS_NO_PATHCONV=1 reg.exe query "$uninst_key" >/dev/null
+          MSYS_NO_PATHCONV=1 "$install_dir/unins000.exe" /VERYSILENT /SUPPRESSMSGBOXES /NORESTART
+          # Inno Setup's uninstaller copies itself to %TEMP% so it can remove
+          # its own directory after exiting; wait briefly for that cleanup.
+          for _ in $(seq 1 30); do
+              [[ ! -e "$install_dir" ]] && break
+              sleep 0.5
+          done
+          [[ ! -e "$install_dir" ]] || { echo "error: $install_dir left after uninstall" >&2; exit 1; }
+          [[ ! -e "$shortcut" ]] || { echo "error: Start menu shortcut left after uninstall" >&2; exit 1; }
+          if MSYS_NO_PATHCONV=1 reg.exe query 'HKCU\Software\Classes\.xtrude' >/dev/null 2>&1; then
+              echo "error: HKCU\\Software\\Classes\\.xtrude left after uninstall" >&2
+              exit 1
+          fi
+          if MSYS_NO_PATHCONV=1 reg.exe query 'HKCU\Software\Classes\XtrudeCAD.Document' >/dev/null 2>&1; then
+              echo "error: HKCU\\Software\\Classes\\XtrudeCAD.Document left after uninstall" >&2
+              exit 1
+          fi
+          if MSYS_NO_PATHCONV=1 reg.exe query "$uninst_key" >/dev/null 2>&1; then
+              echo "error: $uninst_key left after uninstall" >&2
+              exit 1
+          fi
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: windows
+          path: |
+            ${{ env.ZIP }}
+            ${{ env.SETUP }}
+          if-no-files-found: error
