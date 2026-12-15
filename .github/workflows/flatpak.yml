@@ -54,6 +54,22 @@ jobs:
           df -h /
           rm -rf /host/*/* /__t/*
           df -h /
+      # The image's SDK is the one Flathub had when the image was built.
+      # Once Flathub has a newer one, flatpak-builder updates it, and the
+      # update renames folders of the image's read-only layer, which the
+      # container's overlay file system refuses ("Invalid cross-device
+      # link"; flatpak-builder then crashes). Copied, the installation is
+      # all in the writable layer, where the renames work.
+      - name: Make the installed SDK updatable
+        run: |
+          flatpak --installations | while read -r dir; do
+              [ -d "$dir" ] || continue
+              du -sh "$dir"
+              cp -a "$dir" "$dir.copy"
+              rm -rf "$dir"
+              mv "$dir.copy" "$dir"
+          done
+          df -h /
       - name: Name the bundle
         run: |
           version="$(sed -nE '/^\[workspace\.package\]/,/^\[/ s/^version = "([^"]+)"/\1/p' Cargo.toml)"
