@@ -364,7 +364,7 @@ fn the_release_workflow_builds_the_debian_package_on_its_debian_release() {
         !job.contains("source-ref"),
         "a release builds its own commit"
     );
-    assert!(workflow.contains("    needs: [checks, tarball, deb, flatpak]\n"));
+    assert!(workflow.contains("    needs: [checks, tarball, deb, flatpak, windows]\n"));
     // The control file's template is the package this project names.
     let control =
         std::fs::read_to_string(root.join("packaging/debian/control.in")).expect("control.in");
