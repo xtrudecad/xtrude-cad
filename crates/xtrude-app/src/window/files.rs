@@ -141,17 +141,45 @@ pub fn recent_paths() -> Vec<String> {
     }
 }
 
+/// Strip the Windows verbatim prefix (`\\?\`) from a drive path (`\\?\C:\…` →
+/// `C:\…`). UNC paths (`\\?\UNC\…`) and other paths stay unchanged.
+pub fn strip_verbatim_drive(path: &str) -> &str {
+    let Some(rest) = path.strip_prefix(r"\\?\") else {
+        return path;
+    };
+    let bytes = rest.as_bytes();
+    if bytes.len() >= 3
+        && bytes[0].is_ascii_alphabetic()
+        && bytes[1] == b':'
+        && (bytes[2] == b'\\' || bytes[2] == b'/')
+    {
+        rest
+    } else {
+        path
+    }
+}
+
 /// Put `path` at the top of File ▸ Open Recent (Xtrude CAD documents
 /// only).
 pub fn remember_recent(path: &Path) {
     if !document::is_document_path(path) {
         return;
     }
-    let key = path
+    let canon = path
         .canonicalize()
         .unwrap_or_else(|_| path.to_path_buf())
         .to_string_lossy()
         .into_owned();
+    let key = {
+        #[cfg(windows)]
+        {
+            strip_verbatim_drive(&canon).to_owned()
+        }
+        #[cfg(not(windows))]
+        {
+            canon
+        }
+    };
     let mut recent: Vec<String> = recent_paths().into_iter().filter(|x| *x != key).collect();
     recent.insert(0, key);
     recent.truncate(RECENT_MAX);
@@ -1356,4 +1384,31 @@ fn file_name(path: &Path) -> String {
     path.file_name()
         .map(|n| n.to_string_lossy().into_owned())
         .unwrap_or_default()
+}
+
+#[cfg(test)]
+mod tests {
+    use super::strip_verbatim_drive;
+
+    #[test]
+    fn strip_verbatim_drive_strips_only_drive_paths() {
+        assert_eq!(
+            strip_verbatim_drive(r"\\?\C:\dir\a.xtrude"),
+            r"C:\dir\a.xtrude"
+        );
+        assert_eq!(strip_verbatim_drive(r"\\?\d:\a.xtrude"), r"d:\a.xtrude");
+        assert_eq!(
+            strip_verbatim_drive(r"\\?\UNC\server\share\a.xtrude"),
+            r"\\?\UNC\server\share\a.xtrude"
+        );
+        assert_eq!(
+            strip_verbatim_drive(r"\\?\Volume{01234567}\a.xtrude"),
+            r"\\?\Volume{01234567}\a.xtrude"
+        );
+        assert_eq!(strip_verbatim_drive(r"C:\dir\a.xtrude"), r"C:\dir\a.xtrude");
+        assert_eq!(
+            strip_verbatim_drive("/home/user/a.xtrude"),
+            "/home/user/a.xtrude"
+        );
+    }
 }

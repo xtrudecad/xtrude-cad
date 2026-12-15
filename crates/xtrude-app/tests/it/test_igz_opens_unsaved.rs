@@ -13,7 +13,7 @@ use std::rc::Rc;
 
 use common::{window, TmpDir};
 use xtrude_app::tools::place_group::PlaceGroupTool;
-use xtrude_app::window::files::{recent_paths, remember_recent};
+use xtrude_app::window::files::{recent_paths, remember_recent, strip_verbatim_drive};
 use xtrude_app::window::{MainWindow, ScriptedDialogs};
 use xtrude_io::document;
 
@@ -130,7 +130,7 @@ fn test_a_document_opens_with_its_path_and_is_remembered() {
     assert_eq!(w.current_path.as_deref(), Some(path.as_path()));
     assert!(!w.is_dirty());
     assert!(w.title.contains("servo.xtrude") && !w.title.ends_with(" *"));
-    let canon = path.canonicalize().unwrap().to_string_lossy().into_owned();
+    let canon = strip_verbatim_drive(&path.canonicalize().unwrap().to_string_lossy()).to_owned();
     assert_eq!(recent_paths().first(), Some(&canon));
     remember_recent(&igz_copy(&dir));
     assert_eq!(recent_paths(), [canon]);
