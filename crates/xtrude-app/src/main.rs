@@ -5,6 +5,10 @@
 //! `xtrude [document.xtrude]` (an IngeTrazo `document.igz` opens as a new,
 //! unsaved document).
 
+// No console window beside the GUI in release builds on Windows; redirected
+// stdout (--version, --check) still receives output through the inherited handle.
+#![cfg_attr(all(windows, not(debug_assertions)), windows_subsystem = "windows")]
+
 use std::path::PathBuf;
 use xtrude_model::settings::{self, keys};
 
@@ -49,6 +53,21 @@ fn main() -> eframe::Result<()> {
         forced.or_else(|| platform_choice::platform_for(&preference).map(str::to_string));
     let env: std::collections::HashMap<String, String> = std::env::vars().collect();
     let on_wayland = platform_choice::on_wayland(backend.as_deref(), &env);
+    let platform = {
+        #[cfg(windows)]
+        {
+            let _ = on_wayland;
+            "windows"
+        }
+        #[cfg(not(windows))]
+        {
+            if on_wayland {
+                "wayland"
+            } else {
+                "x11"
+            }
+        }
+    };
     let options = eframe::NativeOptions {
         viewport,
         renderer: eframe::Renderer::Wgpu,
@@ -62,7 +81,7 @@ fn main() -> eframe::Result<()> {
             let mut window = MainWindow::new();
             if let Some(rs) = cc.wgpu_render_state.as_ref() {
                 let mut info = GpuInfo::from_adapter(&rs.adapter.get_info());
-                info.platform = (if on_wayland { "wayland" } else { "x11" }).to_string();
+                info.platform = platform.to_string();
                 if gpu_fallback::Env::current().guard {
                     info.fallback = "restarted under X11".to_string();
                 }
@@ -82,10 +101,19 @@ fn main() -> eframe::Result<()> {
     let env = gpu_fallback::Env::current();
     let outcome = match &result {
         Ok(()) => gpu_fallback::on_success(&env),
-        Err(_) => gpu_fallback::on_failure(if on_wayland { "wayland" } else { "x11" }, &env),
+        Err(_) => gpu_fallback::on_failure(platform, &env),
     };
     if let Some(msg) = gpu_fallback::message(outcome) {
         eprintln!("{msg}");
+        // Without a console window on Windows, a printed message goes nowhere.
+        #[cfg(windows)]
+        {
+            let _ = rfd::MessageDialog::new()
+                .set_level(rfd::MessageLevel::Error)
+                .set_title("Xtrude CAD")
+                .set_description(xtrude_model::i18n::tr(msg, &[]))
+                .show();
+        }
     }
     if outcome == Outcome::Restart {
         restart_under_x11();
