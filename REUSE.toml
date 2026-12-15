@@ -19,6 +19,8 @@ path = [
     "packaging/flatpak/flathub.json",
     # The Flathub linter exceptions the manifest needs (see its comments).
     "packaging/flatpak/lint-exceptions.json",
+    # The Debian package's copyright file, in Debian's own format.
+    "packaging/debian/copyright",
     "packaging/screenshots/**",
     "resources/**",
     # Saved `objdump -T` outputs for scripts/release/test_check_glibc.sh,

@@ -1,0 +1,39 @@
+Format: https://www.debian.org/doc/packaging-manuals/copyright-format/1.0/
+Upstream-Name: Xtrude CAD
+Upstream-Contact: The Xtrude CAD Authors <hello@xtrudecad.org>
+Source: https://github.com/xtrudecad/xtrude-cad
+Comment:
+ This package is built by the Xtrude CAD project from the source above
+ (scripts/release/build_deb.sh); it is not part of Debian. The source
+ tree states the licence of every file (LICENSE, LICENSES/, REUSE.toml
+ and the SPDX headers).
+ .
+ The programs are linked statically with the Rust crates that
+ Cargo.lock lists, each under its own licence (MIT, Apache-2.0, BSD,
+ Zlib, MPL-2.0 and others that deny.toml allows), with Manifold
+ (Apache-2.0) and, for xtrude-step only, with Open CASCADE Technology
+ (LGPL-2.1 with the Open CASCADE exception).
+
+Files: *
+Copyright: 2026 Marco Sumari Tellez and IngeTrazo contributors
+           2026 Sebastien Baron
+License: GPL-3+
+Comment:
+ Xtrude CAD is derived from IngeTrazo
+ (https://github.com/ingelibre/ingetrazo). Its reader of .skp files is
+ derived from OpenSKP, copyright 2024-2026 Ahsan Mehmood, under the MIT
+ licence.
+
+License: GPL-3+
+ This program is free software: you can redistribute it and/or modify
+ it under the terms of the GNU General Public License as published by
+ the Free Software Foundation, either version 3 of the License, or
+ (at your option) any later version.
+ .
+ This program is distributed in the hope that it will be useful,
+ but WITHOUT ANY WARRANTY; without even the implied warranty of
+ MERCHANTABILITY or FITNESS FOR A PARTICULAR PURPOSE.  See the
+ GNU General Public License for more details.
+ .
+ On Debian systems, the complete text of the GNU General Public License
+ version 3 can be found in "/usr/share/common-licenses/GPL-3".

@@ -82,6 +82,19 @@ cd xtrude-cad-X.Y.Z-x86_64-linux
 The tarball includes the STEP helper, so STEP import works out of the
 box.
 
+Debian 13 (trixie), amd64: each release also has a package,
+`xtrude-cad-X.Y.Z-debian13-amd64.deb`, with the STEP helper. `apt`
+installs it with the libraries it needs, for every user:
+
+```bash
+sha256sum -c --ignore-missing SHA256SUMS
+sudo apt install ./xtrude-cad-X.Y.Z-debian13-amd64.deb
+sudo apt remove xtrude-cad      # removes it again
+```
+
+It is built on Debian 13 and does not install on an older release; use
+the tarball there.
+
 Flathub: not published yet.
 
 ## Build and run

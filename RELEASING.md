@@ -10,7 +10,8 @@ it.
 ## 1. Prepare the release commit
 
 1. Bump the workspace `version` in `Cargo.toml` (the single source:
-   `xtrude --version`, the document's `app_version`, the tarball's name) and
+   `xtrude --version`, the document's `app_version`, the release files'
+   names, the Debian package's version) and
    let Cargo update `Cargo.lock` (`cargo check`; CI builds with
    `--locked`).
 2. Add the release to the top of `<releases>` in
@@ -70,6 +71,11 @@ before anything is built.
   packed binary's `--version`, and installs and uninstalls the tarball
   in a temporary prefix with its `install.sh` (`scripts/check.sh`
   already tests the glibc check and `install.sh` on every push);
+- **deb**: builds `xtrude-cad-X.Y.Z-debian13-amd64.deb` in a
+  `debian:13` container (see [Debian package](#debian-package)), lints
+  it with `lintian`, installs it with `apt`, runs the installed
+  `xtrude --version` and the STEP helper on a test file, and removes
+  it;
 - **flatpak**: builds `xtrude-cad-X.Y.Z-x86_64.flatpak` and lints it
   with Flathub's linter (see [Flatpak](#flatpak));
 - **release**: writes `SHA256SUMS`, attests every file's build
@@ -95,7 +101,8 @@ git push origin vX.Y.Z
 On the releases page, open the draft and check:
 
 - the notes (edit them here if needed; the metainfo keeps the original);
-- the files: the tarball, the `.flatpak` bundle and `SHA256SUMS`;
+- the files: the tarball, the `.deb` package, the `.flatpak` bundle
+  and `SHA256SUMS`;
 - optionally, download the tarball and try it (`./install.sh`, then
   `./install.sh --uninstall`).
 
@@ -183,6 +190,57 @@ The tarball lands in `target/release-dist/`. AlmaLinux 8's own GCC 8
 cannot build Manifold (the solid booleans), so the build uses
 gcc-toolset-14's compiler, which targets the same glibc. rustup installs
 the toolchain that `rust-toolchain.toml` pins.
+
+## Debian package
+
+`scripts/release/build_deb.sh` builds
+`xtrude-cad-X.Y.Z-debian13-amd64.deb`, the package `xtrude-cad` for
+Debian 13 (trixie): both binaries in `/usr/bin`, the desktop
+integration files and icons under `/usr/share`, and no maintainer
+script (dpkg's triggers refresh the desktop, MIME and icon caches).
+
+- **Version.** The workspace version as
+  `scripts/release/deb_version.sh` writes it: `X.Y.Z-1~deb13`, and
+  `X.Y.Z~rc.N-1~deb13` for a release candidate, which dpkg sorts before
+  the release. The revision `-1~deb13` lets a package of the same
+  version in Debian itself, or this project's build for a later Debian
+  release, replace it. The file is not named as dpkg would name it
+  (`xtrude-cad_X.Y.Z-1~deb13_amd64.deb`): GitHub renames a release file
+  whose name has a tilde.
+- **Dependencies.** `packaging/debian/control.in` is the control file's
+  template. `dpkg-shlibdeps` computes the dependencies of the binaries
+  themselves (the C and C++ runtimes), at the versions of the system
+  that builds: that is why the build runs on Debian 13, and why the
+  script refuses another system. The libraries the app loads at run
+  time (X11, Wayland, Vulkan or EGL) are listed by hand in the
+  template; a dependency bump that loads a new one adds it there.
+- **Another Debian release.** A package for Debian 14 is a second job
+  in a `debian:14` container, with `DEBIAN_RELEASE` and
+  `DEBIAN_CODENAME` in `build_deb.sh` taken from the system instead of
+  fixed. Until then the one package targets Debian 13 only.
+
+`scripts/check.sh` tests the scripts on stand-in binaries
+(`test_build_deb.sh`): the version and its order under dpkg, the control
+fields, the files with their modes, and that two runs make the same
+bytes. To debug the job, build the package locally in the same
+container, as for the tarball (the command is in `build_deb.sh`'s
+header):
+
+```bash
+podman run --rm -v "$PWD":/src:z -w /src \
+    -e CARGO_TARGET_DIR=/src/target/debian13 \
+    -e CARGO_HOME=/src/target/debian13-cargo \
+    -e RUSTUP_HOME=/src/target/debian13-rustup \
+    debian:13 bash -c '
+      apt-get update -q && apt-get install -y -q --no-install-recommends \
+          build-essential cmake perl git curl ca-certificates dpkg-dev &&
+      curl -sSf https://sh.rustup.rs | sh -s -- -y --profile minimal \
+          --default-toolchain none --no-modify-path &&
+      export PATH="$CARGO_HOME/bin:$PATH" &&
+      scripts/release/build_deb.sh'
+```
+
+The package lands in `target/release-dist/`.
 
 ## Flatpak
 

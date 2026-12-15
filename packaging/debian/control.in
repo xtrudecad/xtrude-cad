@@ -1,0 +1,44 @@
+# SPDX-License-Identifier: GPL-3.0-or-later
+# SPDX-FileCopyrightText: 2026 The Xtrude CAD Authors (see AUTHORS)
+#
+# The control file of the Debian package, which
+# scripts/release/build_deb.sh fills in: it drops these comment lines and
+# replaces each @NAME@.
+#
+# Depends: @SHLIBS@ is what dpkg-shlibdeps finds for the two binaries
+# (the C and C++ runtimes). The other libraries are not linked: winit,
+# wgpu and the file dialogs load them at run time, so they are listed
+# by hand, one package per library name in the binary
+# (`strings xtrude | grep -oE 'lib[A-Za-z0-9_+-]+\.so[.0-9]*' | sort -u`
+# lists them; a dependency bump that loads another adds its package
+# here). Both window systems are there, since one package serves X11
+# and Wayland sessions, and either GPU API: wgpu draws with Vulkan, or
+# with OpenGL ES through EGL where no Vulkan driver exists.
+#
+# Recommends: the file dialogs are the desktop portal's, asked over
+# D-Bus.
+Package: xtrude-cad
+Version: @VERSION@
+Architecture: @ARCH@
+Maintainer: The Xtrude CAD Authors <hello@xtrudecad.org>
+Installed-Size: @INSTALLED_SIZE@
+Depends: @SHLIBS@,
+ libdbus-1-3,
+ libwayland-client0, libwayland-egl1,
+ libx11-6, libx11-xcb1, libxcb1, libxcursor1, libxi6,
+ libxkbcommon0, libxkbcommon-x11-0,
+ libvulkan1 | libegl1
+Recommends: xdg-desktop-portal
+Section: graphics
+Priority: optional
+Homepage: https://xtrudecad.org
+Description: push/pull 3D modelling for 3D-printable parts
+ Xtrude CAD is a 3D modeller for precise technical parts that will be
+ 3D-printed: robot parts, brackets, enclosures, PCB mounts, servo horns.
+ You draw a profile on a face and push or pull it into a solid, typing
+ exact lengths as you go.
+ .
+ Parts export to STL, 3MF and OBJ for the slicer. STL, OBJ, DXF and STEP
+ files can be imported; STEP import runs in the helper program
+ xtrude-step, which this package includes. Extensions written in Lua add
+ commands that build parametric geometry such as gears and boxes.
