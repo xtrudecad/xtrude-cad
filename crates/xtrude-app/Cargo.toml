@@ -35,6 +35,9 @@ serde_json.workspace = true
 regex = "1"
 indexmap.workspace = true
 
+[build-dependencies]
+winresource = { version = "0.1", default-features = false }
+
 [lints]
 workspace = true
 
