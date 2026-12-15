@@ -6,7 +6,6 @@
 //! A test binary of its own, outside `tests/it`: it changes the working
 //! directory and `XDG_STATE_HOME`, which would leak into other tests.
 
-use std::io::Write;
 use std::path::PathBuf;
 use std::sync::Mutex;
 
@@ -57,8 +56,11 @@ fn test_user_log_dir_is_writable_and_outside_the_app() {
     std::fs::write(d.join("probe"), "x").unwrap();
 }
 
+// Uses POSIX directory mode bits to make the working directory read-only.
+#[cfg(unix)]
 #[test]
 fn test_crash_log_opens_with_a_read_only_cwd_and_no_stderr() {
+    use std::io::Write;
     use std::os::unix::fs::PermissionsExt;
     let _g = ENV.lock().unwrap_or_else(|e| e.into_inner());
     let (tmp, _state) = state_home();

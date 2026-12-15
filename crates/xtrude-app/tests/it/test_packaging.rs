@@ -95,6 +95,8 @@ fn the_desktop_file_runs_the_binary_and_matches_the_window() {
     assert_eq!(desktop_entry("StartupWMClass").as_deref(), Some(APP_ID));
 }
 
+// Checks POSIX execute mode bits on the Linux install script.
+#[cfg(unix)]
 #[test]
 fn the_install_script_is_executable_and_rewrites_the_desktop_exec() {
     use std::os::unix::fs::PermissionsExt;
