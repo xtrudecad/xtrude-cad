@@ -237,6 +237,24 @@ fn test_the_assembly_keeps_its_parts_placements_names_and_colours() {
 }
 
 #[test]
+fn test_a_non_ascii_path_imports() {
+    let Some(h) = helper() else { return };
+    let dir = common::TmpDir::new();
+    let sub = dir.join("pièces-é-日本");
+    std::fs::create_dir_all(&sub).unwrap();
+    let path = sub.join("pièce-é-日本.step");
+    std::fs::copy(fixture("cube.step"), &path).unwrap();
+    let payload = parse_step_with(&h, &path, &Tessellation::default(), None, None)
+        .unwrap_or_else(|e| panic!("{}: {e}", path.display()));
+    assert!(payload.warnings.is_empty(), "{:?}", payload.warnings);
+    let mut scene = Scene::new();
+    apply_payload(&mut scene, &payload).unwrap();
+    assert_eq!(scene.doc.groups[0].name, "Cube");
+    assert_size(&scene, [10.0, 10.0, 10.0], 1e-6);
+    assert_close(volume_mm3(&scene, "pièce-é-日本.step"), 1000.0, 1e-9);
+}
+
+#[test]
 fn test_a_malformed_file_fails_without_a_payload() {
     let Some(h) = helper() else { return };
     let dir = common::TmpDir::new();
