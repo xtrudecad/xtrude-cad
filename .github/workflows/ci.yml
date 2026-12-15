@@ -237,3 +237,65 @@ jobs:
           XTRUDE_STEP_HELPER: ${{ github.workspace }}/target/release/xtrude-step
           XTRUDE_STEP_REQUIRED: "1"
         run: cargo test --locked -p xtrude-io --test it -- test_step test_convert_step
+
+  # The Windows counterpart of `step-helper`: builds `xtrude-step.exe` with
+  # OpenCascade (cached by `occt-sys`, MSVC toolset version and `build.rs`)
+  # and runs the STEP tests against it with `XTRUDE_STEP_REQUIRED=1`.
+  step-helper-windows:
+    runs-on: windows-2022
+    defaults:
+      run:
+        shell: bash
+    env:
+      # occt-sys' CMake files predate CMake 4.
+      CMAKE_POLICY_VERSION_MINIMUM: "3.5"
+      # OpenCascade's installation, cached on its own (below).
+      OCCT_CACHE: ${{ github.workspace }}/.occt-install
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - name: Install the pinned toolchain
+        run: rustup toolchain install
+      - uses: Swatinem/rust-cache@6323deb102c322ba6fcbdcafc7e3dddab59af2b6 # v2.9.2
+        with:
+          key: step-helper-windows
+      - name: Name the OpenCascade build
+        id: occt
+        run: |
+          occt_sys="$(grep -A1 '^name = "occt-sys"$' Cargo.lock | sed -nE 's/^version = "(.*)"/\1/p')"
+          vswhere="/c/Program Files (x86)/Microsoft Visual Studio/Installer/vswhere.exe"
+          vs="$("$vswhere" -latest -products '*' -requires Microsoft.VisualStudio.Component.VC.Tools.x86.x64 -property installationPath | tr -d '\r')"
+          msvc="$(tr -d '\r\n' < "$vs/VC/Auxiliary/Build/Microsoft.VCToolsVersion.default.txt")"
+          echo "key=occt-$occt_sys-msvc-$msvc-${{ hashFiles('crates/xtrude-step/build.rs') }}" | tee -a "$GITHUB_OUTPUT"
+      - uses: actions/cache/restore@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
+        id: occt-cache
+        with:
+          path: ${{ env.OCCT_CACHE }}
+          key: ${{ steps.occt.outputs.key }}
+      - name: Use the cached OpenCascade
+        if: steps.occt-cache.outputs.cache-hit == 'true'
+        run: echo "XTRUDE_OCCT_DIR=$OCCT_CACHE" >>"$GITHUB_ENV"
+      - name: Build the helper with OpenCascade
+        run: cargo build --release --locked -p xtrude-step --features occt
+      # A cache miss built OpenCascade into target/OCCT: keep its
+      # installation for the next runs, saved right after the build, so
+      # that a failing lint or test does not throw the build away.
+      - name: Keep the OpenCascade build
+        if: steps.occt-cache.outputs.cache-hit != 'true'
+        run: |
+          mkdir -p "$OCCT_CACHE"
+          cp -a target/OCCT/lib target/OCCT/include "$OCCT_CACHE/"
+          du -sh "$OCCT_CACHE"
+      - uses: actions/cache/save@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
+        if: steps.occt-cache.outputs.cache-hit != 'true'
+        with:
+          path: ${{ env.OCCT_CACHE }}
+          key: ${{ steps.occt.outputs.key }}
+      - name: Lint the helper with OpenCascade
+        run: cargo clippy --locked -p xtrude-step --features occt --all-targets -- -D warnings
+      - name: Run the STEP tests against it
+        env:
+          XTRUDE_STEP_HELPER: ${{ github.workspace }}/target/release/xtrude-step.exe
+          XTRUDE_STEP_REQUIRED: "1"
+        run: cargo test --locked -p xtrude-io --test it -- test_step test_convert_step
