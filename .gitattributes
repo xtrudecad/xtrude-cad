@@ -1,0 +1,4 @@
+# SPDX-License-Identifier: GPL-3.0-or-later
+# SPDX-FileCopyrightText: 2026 The Xtrude CAD Authors (see AUTHORS)
+# Keep line endings as committed on every platform (two STEP fixtures are CRLF on purpose).
+* -text
