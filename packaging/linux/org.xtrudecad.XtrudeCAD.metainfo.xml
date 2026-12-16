@@ -53,15 +53,15 @@
   <screenshots>
     <screenshot type="default">
       <caption>Pulling the face of a bracket, with through holes and a dimension</caption>
-      <image>https://raw.githubusercontent.com/xtrudecad/xtrude-cad/v0.1.1/packaging/screenshots/bracket-push-pull.png</image>
+      <image>https://raw.githubusercontent.com/xtrudecad/xtrude-cad/v0.1.2/packaging/screenshots/bracket-push-pull.png</image>
     </screenshot>
     <screenshot>
       <caption>A hexapod robot assembly, its nested groups and components in the model tree</caption>
-      <image>https://raw.githubusercontent.com/xtrudecad/xtrude-cad/v0.1.1/packaging/screenshots/assembly-model-tree.png</image>
+      <image>https://raw.githubusercontent.com/xtrudecad/xtrude-cad/v0.1.2/packaging/screenshots/assembly-model-tree.png</image>
     </screenshot>
     <screenshot>
       <caption>A servo in an exploded view, with the size of each part</caption>
-      <image>https://raw.githubusercontent.com/xtrudecad/xtrude-cad/v0.1.1/packaging/screenshots/servo-exploded-parts.png</image>
+      <image>https://raw.githubusercontent.com/xtrudecad/xtrude-cad/v0.1.2/packaging/screenshots/servo-exploded-parts.png</image>
     </screenshot>
   </screenshots>
 
@@ -73,6 +73,16 @@
   <content_rating type="oars-1.1"/>
 
   <releases>
+    <release version="0.1.2-rc.1" date="2026-12-16" type="development">
+      <description>
+        <p>A release candidate for 0.1.2, the first version with a Windows build, to try before the release.</p>
+        <ul>
+          <li>Xtrude CAD runs on 64-bit Windows 10 and 11: an installer that needs no administrator rights, and a zip to run from any folder. STEP import is included.</li>
+          <li>The Windows files are not code-signed yet, so Windows warns when they are first opened; the README says how to check a download.</li>
+          <li>A Debian 13 package.</li>
+        </ul>
+      </description>
+    </release>
     <release version="0.1.1" date="2026-12-15" type="stable">
       <description>
         <p>A maintenance release: fixes, and safer handling of damaged files.</p>
