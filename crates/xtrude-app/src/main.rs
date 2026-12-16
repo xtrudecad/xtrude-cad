@@ -5,13 +5,16 @@
 //! `xtrude [document.xtrude]` (an IngeTrazo `document.igz` opens as a new,
 //! unsaved document).
 
-// No console window beside the GUI in release builds on Windows; redirected
-// stdout (--version, --check) still receives output through the inherited handle.
+// No console window beside the GUI in release builds on Windows. Commands that
+// print and exit (--version, --check) attach to the parent console before
+// printing; the GUI window never attaches so terminal Ctrl+C or closing the
+// terminal cannot kill it and lose unsaved work.
 #![cfg_attr(all(windows, not(debug_assertions)), windows_subsystem = "windows")]
 
 use std::path::PathBuf;
 use xtrude_model::settings::{self, keys};
 
+use xtrude_app::cli_console;
 use xtrude_app::gpu_fallback::{self, Outcome};
 use xtrude_app::platform_choice::{self, ENV_OVERRIDE};
 use xtrude_app::shell::XtrudeApp;
@@ -25,15 +28,20 @@ fn icon() -> Option<egui::IconData> {
 }
 
 fn main() -> eframe::Result<()> {
-    let args: Vec<String> = std::env::args()
-        .skip(1)
+    let raw_args: Vec<String> = std::env::args().skip(1).collect();
+    if cli_console::prints_and_exits(&raw_args) {
+        cli_console::attach_parent_console();
+    }
+    let args: Vec<String> = raw_args
+        .iter()
         .filter(|a| !a.starts_with("--"))
+        .cloned()
         .collect();
-    if std::env::args().any(|a| a == "--version") {
+    if raw_args.iter().any(|a| a == "--version") {
         println!("Xtrude CAD {}", env!("CARGO_PKG_VERSION"));
         return Ok(());
     }
-    if std::env::args().any(|a| a == "--check") {
+    if raw_args.iter().any(|a| a == "--check") {
         std::process::exit(self_check());
     }
     xtrude_model::crash::install_panic_hook();
