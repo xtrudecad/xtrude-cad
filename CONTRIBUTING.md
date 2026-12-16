@@ -96,9 +96,11 @@ To try the app without touching your desktop settings, run it with
 can start it on a headless Xvfb display).
 
 On Windows (64-bit), install Visual Studio 2022 Build Tools with the
-**Desktop development with C++** workload, CMake, Git and rustup. Run
-`cargo clippy --workspace --all-targets --locked -- -D warnings` and
-`cargo test --workspace --locked` (`scripts/check.sh` targets Linux).
+**Desktop development with C++** workload, CMake, Git and rustup. Build
+from a **Developer Command Prompt for VS 2022** or add `cmake` to the
+`PATH` (Visual Studio installs CMake without adding it to the system
+`PATH`). Run `cargo clippy --workspace --all-targets --locked -- -D warnings`
+and `cargo test --workspace --locked` (`scripts/check.sh` targets Linux).
 `XDG_CONFIG_HOME` overrides `%APPDATA%\xtrude` there too.
 
 ## Commits

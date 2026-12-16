@@ -130,7 +130,10 @@ Metal, DX12 or OpenGL ES 3 support. Linux and 64-bit Windows are
 supported.
 
 On Windows, install Visual Studio 2022 Build Tools with the **Desktop
-development with C++** workload, CMake, Git and rustup.
+development with C++** workload, CMake, Git and rustup. Visual Studio's
+installer does not add its bundled CMake to the system `PATH`, so build
+from a **Developer Command Prompt for VS 2022** or put `cmake` on the
+`PATH` first.
 
 ```bash
 cargo run --release -p xtrude-app                 # launch
