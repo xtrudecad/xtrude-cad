@@ -16,9 +16,12 @@ fn main() {
     }
 
     let icon = "../../resources/icons/xtrude.ico";
+    let manifest = "../../packaging/windows/xtrude.manifest";
     println!("cargo:rerun-if-changed={icon}");
+    println!("cargo:rerun-if-changed={manifest}");
     let mut res = winresource::WindowsResource::new();
     res.set_icon(icon);
+    res.set_manifest_file(manifest);
     res.set("ProductName", "Xtrude CAD");
     // Windows shows FileDescription as the program's name in Task Manager and "Open with".
     res.set("FileDescription", "Xtrude CAD");

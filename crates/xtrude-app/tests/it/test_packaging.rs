@@ -829,3 +829,52 @@ fn the_windows_installer_associates_xtrude_and_nothing_else() {
         "ProgID must register the open command with %1"
     );
 }
+
+#[test]
+fn the_windows_manifest_is_minimal_and_embedded() {
+    let root = Path::new(env!("CARGO_MANIFEST_DIR")).join("../..");
+    let text = std::fs::read_to_string(root.join("packaging/windows/xtrude.manifest"))
+        .expect("packaging/windows/xtrude.manifest");
+    let doc = roxmltree::Document::parse(&text).expect("well-formed XML");
+
+    let exec = doc
+        .descendants()
+        .find(|n| n.has_tag_name("requestedExecutionLevel"))
+        .expect("requestedExecutionLevel");
+    assert_eq!(exec.attribute("level"), Some("asInvoker"));
+    assert_eq!(exec.attribute("uiAccess"), Some("false"));
+
+    let supported_os: Vec<_> = doc
+        .descendants()
+        .filter(|n| n.has_tag_name("supportedOS"))
+        .map(|n| n.attribute("Id").unwrap_or_default())
+        .collect();
+    assert_eq!(
+        supported_os,
+        ["{8e0f7a12-bfb3-4fe8-b9a5-48fd50a15a9a}"],
+        "manifest should target Windows 10/11 only"
+    );
+
+    let long_path = doc
+        .descendants()
+        .find(|n| n.has_tag_name("longPathAware"))
+        .expect("longPathAware");
+    assert_eq!(long_path.text(), Some("true"));
+
+    // No version number and no DPI setting (winit sets per-monitor DPI awareness).
+    assert!(
+        doc.descendants().all(|n| n.attribute("version").is_none()),
+        "manifest must not hard-code a version"
+    );
+    assert!(
+        doc.descendants()
+            .all(|n| !n.tag_name().name().to_ascii_lowercase().contains("dpi")),
+        "manifest must not set DPI awareness"
+    );
+
+    let build_rs = std::fs::read_to_string(Path::new(env!("CARGO_MANIFEST_DIR")).join("build.rs"))
+        .expect("build.rs");
+    assert!(build_rs.contains("packaging/windows/xtrude.manifest"));
+    assert!(build_rs.contains("set_manifest_file"));
+    assert!(build_rs.contains("cargo:rerun-if-changed={manifest}"));
+}
