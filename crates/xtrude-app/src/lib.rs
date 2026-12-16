@@ -10,6 +10,7 @@
 /// their `xtrude` folders.
 pub const APP_ID: &str = "org.xtrudecad.XtrudeCAD";
 
+pub mod cli_console;
 pub mod fontmetrics;
 pub mod gpu_fallback;
 pub mod input;
